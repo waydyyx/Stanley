@@ -1,0 +1,23 @@
+# Environnement & secrets
+.venv/
+.env
+
+# Modèles téléchargés (volumineux, re-téléchargeables via scripts/telecharger_modeles.py)
+models/*
+!models/.gitkeep
+
+# Données locales (mémoire, journaux, sauvegardes, traces)
+data/*
+!data/.gitkeep
+
+# Caches Python / outils
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+ui/node_modules/
+ui/dist/
+*.egg-info/
+
+# Divers
+*.log

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Stanley</title>
+  </head>
+  <body>
+    <canvas id="bg"></canvas>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">◈</span>
+          <div>
+            <div class="brand-name">STANLEY</div>
+            <div class="brand-sub">assistant personnel · local-first</div>
+          </div>
+        </div>
+        <div class="pills">
+          <div class="pill" id="pill-cam"><i></i><span>Caméra</span><b id="cam-text">…</b></div>
+          <div class="pill" id="pill-fps"><i></i><span>IPS</span><b id="fps-text">–</b></div>
+          <div class="pill" id="pill-hand"><i></i><span>Main</span><b id="hand-text">absente</b></div>
+          <div class="pill" id="pill-gesture"><i></i><span>Geste</span><b id="gesture-text">aucun</b></div>
+        </div>
+        <div class="clock">
+          <div id="clock-time">--:--:--</div>
+          <div id="clock-date" class="muted"></div>
+        </div>
+      </header>
+
+      <main class="main">
+        <section class="stage" id="stage">
+          <div class="idle-hint" id="idle-hint">
+            <div class="hint-icon">✋</div>
+            <h2>Montre ta main ouverte</h2>
+            <p>Paume face à la caméra, à 50–80 cm.<br />Le menu spatial s'ouvre après ~0,2 s.</p>
+            <div class="hint-legend">
+              <span>✊ Poing</span> fermer le menu &nbsp;·&nbsp; <span>🤏 Pincement</span> sélectionner
+            </div>
+          </div>
+
+          <div class="menu" id="menu">
+            <div class="menu-core" id="menu-core">
+              <div class="core-text">Stanley</div>
+            </div>
+          </div>
+
+          <div class="cursor" id="cursor">
+            <div class="cursor-ring"></div>
+            <div class="cursor-dot"></div>
+          </div>
+          <div class="toast" id="toast"></div>
+        </section>
+
+        <aside class="panel">
+          <div class="panel-title">Assistant vocal</div>
+
+          <div class="block voice-block">
+            <div class="voice-state-row">
+              <div class="voice-state" id="voice-state">
+                <i class="vs-dot"></i><span id="voice-state-text">hors ligne</span>
+              </div>
+              <button id="btn-mic" class="mic-btn" title="Maintenir pour parler (ou touche Espace)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+              </button>
+            </div>
+            <div class="chat-log" id="chat-log">
+              <div class="chat-empty">Maintiens <kbd>Espace</kbd> ou le bouton micro, puis parle.<br />Ou dis « <b>Stanley</b> » quand le mot de réveil est actif.</div>
+            </div>
+            <div class="chat-input-row">
+              <input type="text" id="chat-input" placeholder="Écrire à Stanley…" autocomplete="off" />
+              <button id="btn-send">Envoyer</button>
+            </div>
+            <div class="chat-hints">
+              <span>« quelle heure »</span><span>« prends une note… »</span><span>« mes notes »</span><span>« ouvre le menu »</span>
+            </div>
+          </div>
+
+          <div class="panel-title">Diagnostic gestuel</div>
+
+          <div class="preview-wrap" id="preview-wrap">
+            <img id="preview" alt="Aperçu caméra" />
+            <div class="preview-overlay" id="preview-overlay">Aperçu indisponible — cliquer pour réessayer</div>
+            <div class="preview-badge">aperçu mémoire · jamais enregistré</div>
+          </div>
+
+          <div class="stats-row">
+            <div class="stat"><label>Confiance</label><b id="stat-conf">–</b></div>
+            <div class="stat"><label>Main</label><b id="stat-hand">–</b></div>
+            <div class="stat"><label>Inférence</label><b id="stat-infer">–</b></div>
+            <div class="stat"><label>Latence</label><b id="stat-lat">–</b></div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span>Pincement</span><b id="pinch-value">–</b></div>
+            <div class="gauge">
+              <div class="gauge-zone" id="gauge-zone"></div>
+              <div class="gauge-marker enter" id="marker-enter"></div>
+              <div class="gauge-marker exit" id="marker-exit"></div>
+              <div class="gauge-fill" id="gauge-fill"></div>
+            </div>
+            <div class="gauge-scale"><span>0</span><span>0,5</span><span>1,0</span><span>1,5</span></div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span>Doigts étendus</span><b id="fingers-value">0/4</b></div>
+            <div class="fingers" id="fingers"></div>
+          </div>
+
+          <div class="block states">
+            <div class="state" id="state-open"><i></i><span>Main ouverte</span><em>brut</em><b>validé</b></div>
+            <div class="state" id="state-pinch"><i></i><span>Pincement</span><em>brut</em><b>validé</b></div>
+            <div class="state" id="state-fist"><i></i><span>Poing</span><em>brut</em><b>validé</b></div>
+          </div>
+
+          <div class="block tuning">
+            <div class="block-head"><span>Réglages des seuils</span></div>
+            <div class="tuning-grid">
+              <label>Entrée <input type="number" id="in-enter" step="0.01" min="0.05" max="0.6" /></label>
+              <label>Sortie <input type="number" id="in-exit" step="0.01" min="0.05" max="0.8" /></label>
+              <label class="check"><input type="checkbox" id="in-palm" /> Paume face caméra exigée</label>
+              <label class="check"><input type="checkbox" id="in-flip" /> Inverser gauche/droite</label>
+            </div>
+            <button id="btn-apply">Appliquer</button>
+          </div>
+
+          <div class="block log-block">
+            <div class="block-head"><span>Journal des gestes</span></div>
+            <ul id="event-log"></ul>
+          </div>
+        </aside>
+      </main>
+
+      <footer class="footer">
+        <button id="btn-settings" class="settings-btn" title="Réglages audio (micro, haut-parleurs)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h0a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h0a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v0a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>
+          Réglages
+        </button>
+        <span><kbd>Échap</kbd> fermer le menu</span>
+        <span><kbd>Espace</kbd> maintenir pour parler</span>
+        <span id="conn-state" class="conn">connexion…</span>
+      </footer>
+
+      <div class="modal-backdrop" id="settings-modal">
+        <div class="modal" role="dialog" aria-label="Réglages audio">
+          <div class="modal-head">
+            <span>Réglages audio</span>
+            <button id="btn-settings-close" title="Fermer">✕</button>
+          </div>
+          <label class="modal-field">
+            <span>Micro (entrée)</span>
+            <select id="sel-input"></select>
+          </label>
+          <label class="modal-field">
+            <span>Haut-parleurs (sortie)</span>
+            <select id="sel-output"></select>
+          </label>
+          <label class="modal-field check">
+            <input type="checkbox" id="in-voice-answers" />
+            <span>Stanley répond à voix haute</span>
+          </label>
+          <div class="modal-note">
+            Le changement de micro redémarre l'écoute. Transcription, mot de réveil
+            et voix restent 100 % locaux.
+          </div>
+          <div class="modal-actions">
+            <button id="btn-settings-apply" class="primary">Appliquer</button>
+            <button id="btn-settings-cancel">Annuler</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
