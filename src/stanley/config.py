@@ -110,9 +110,10 @@ class AudioSettings(BaseModel):
     tts_enabled: bool = True
     voice_answers: bool = True
     wakeword: str = "auto"  # auto | porcupine | vosk | off
-    vad_threshold: float = 0.006
-    silence_ms: int = 650
-    max_record_s: float = 12.0
+    vad_threshold: float = Field(default=0.006, ge=0.0005, le=0.2)
+    # Fin de phrase après ~1,2 s de silence (réglable dans l'interface).
+    silence_ms: int = Field(default=1200, ge=200, le=5000)
+    max_record_s: float = Field(default=60.0, ge=1.0, le=60.0)
 
 
 class AISettings(BaseModel):
@@ -133,7 +134,8 @@ class AgentSettings(BaseModel):
 
     enabled: bool = True
     observation_enabled: bool = True
-    spontaneous_enabled: bool = True
+    # Les remarques spontanées ne parlent jamais sans demande explicite.
+    spontaneous_enabled: bool = False
     exploration_enabled: bool = True
     visual_memory_enabled: bool = True
     zoom_enabled: bool = True
@@ -190,6 +192,8 @@ class Scene3DSettings(BaseModel):
 
 
 class Settings(BaseModel):
+    # Version des préférences pour les migrations ponctuelles (B4 notamment).
+    prefs_version: int = 1
     vision: VisionSettings = Field(default_factory=VisionSettings)
     gestures: GestureSettings = Field(default_factory=GestureSettings)
     audio: AudioSettings = Field(default_factory=AudioSettings)
@@ -214,7 +218,13 @@ def load_settings() -> Settings:
         settings = Settings()
         if PREFS_PATH.exists():
             try:
-                settings = Settings.model_validate_json(PREFS_PATH.read_text("utf-8"))
+                raw = json.loads(PREFS_PATH.read_text("utf-8"))
+                settings = Settings.model_validate(raw)
+                # B4 : les anciennes préférences enregistrées avec les remarques
+                # spontanées actives sont migrées une seule fois vers « désactivé ».
+                if int(raw.get("prefs_version", 0) or 0) < 1:
+                    settings.agent.spontaneous_enabled = False
+                    settings.prefs_version = 1
             except Exception:  # fichier corrompu -> on repart sur les défauts
                 settings = Settings()
         PREFS_PATH.write_text(settings.model_dump_json(indent=2), encoding="utf-8")

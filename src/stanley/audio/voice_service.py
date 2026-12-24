@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from typing import Callable
@@ -26,6 +27,13 @@ from .wakeword import WakeWordDetector
 logger = logging.getLogger("stanley.voice")
 
 STATES = ("off", "idle", "listening", "transcribing", "thinking", "speaking", "error")
+
+
+def adaptive_vad_threshold(base_threshold: float, noise_floor: float) -> float:
+    """Seuil VAD adapté au bruit ambiant mesuré (RMS), sans dépendance externe."""
+    base = max(0.0005, float(base_threshold))
+    floor = max(0.0, float(noise_floor))
+    return max(base, min(0.25, floor * 2.5 + 0.0015))
 
 
 class VoiceService:
@@ -59,6 +67,9 @@ class VoiceService:
         self._last_transcript = ""
         self._mic_level: float = 0.0  # niveau RMS instantané du micro (0..1)
         self._paused = False
+        self._noise_floor: float = 0.0
+        self._calibrated_threshold: float = float(audio.vad_threshold)
+        self._pending_confirmation: str | None = None
 
         self.stt = WhisperSTT(model_name=audio.stt_model, device=audio.stt_device)
         self.tts = PiperTTS(
@@ -168,28 +179,41 @@ class VoiceService:
 
         with self._lock:
             # Niveau micro en temps réel (barre de son), toujours mesuré
-            self._mic_level = rms(block)
+            level = rms(block)
+            self._mic_level = level
             if self._paused:
                 return
 
+            # Calibration continue du bruit ambiant (plancher RMS lissé).
+            if self.state != "listening" or not self._speech_seen:
+                if level < max(float(audio.vad_threshold) * 4.0, 0.05):
+                    self._noise_floor = (
+                        level if self._noise_floor <= 0.0 else self._noise_floor * 0.9 + level * 0.1
+                    )
+                    self._calibrated_threshold = adaptive_vad_threshold(
+                        audio.vad_threshold, self._noise_floor
+                    )
+
             if self.state == "listening":
                 self._capture.append(block)
-                level = rms(block)
                 now = time.perf_counter()
-                if level >= audio.vad_threshold:
+                threshold = adaptive_vad_threshold(audio.vad_threshold, self._noise_floor)
+                self._calibrated_threshold = threshold
+                if level >= threshold:
                     self._speech_seen = True
                     self._last_voice = now
-                # Fin auto (mode wake) : silence après avoir parlé
+                # Fin de phrase : silence après avoir parlé (~1,2 s réglable).
+                silence_elapsed_ms = (now - self._last_voice) * 1000.0
                 if (
-                    self._wake_mode
-                    and self._speech_seen
-                    and (now - self._last_voice) * 1000.0 >= audio.silence_ms
+                    self._speech_seen
+                    and (self._wake_mode or not self._ptt)
+                    and silence_elapsed_ms >= audio.silence_ms
                 ):
                     self._finish_capture_locked("silence")
                 # Mode wake sans parole : abandon après 3,5 s
                 elif self._wake_mode and (now - self._capture_started) > 3.5 and not self._speech_seen:
                     self._cancel_capture_locked("aucune parole")
-                # Durée max
+                # Durée max (jusqu'à 60 s configurable)
                 elif now - self._capture_started >= audio.max_record_s:
                     self._finish_capture_locked("max")
             elif self.state == "idle" and self.wake is not None and self.wake.enabled:
@@ -250,13 +274,23 @@ class VoiceService:
             self.wake.reset()
 
     # ------------------------------------------------------- pipeline parole
+    @staticmethod
+    def _confirmation_kind(text: str) -> str:
+        norm = text.lower().strip()
+        if re.match(r"^(oui|ouais|d'accord|ok|confirme|vas[- ]y|exact|correct)\b", norm):
+            return "yes"
+        if re.match(r"^(non|niet|annule|pas\s+maintenant|stop|faux)\b", norm):
+            return "no"
+        return "other"
+
     async def _process_audio(self, chunks: list[np.ndarray], rate: int) -> None:
         try:
             if not chunks:
                 self._set_state("idle")
                 return
             raw = np.concatenate(chunks)
-            mono16 = resample(raw, rate, self._settings_provider().audio.stt_rate)
+            stt_rate = float(self._settings_provider().audio.stt_rate)
+            mono16 = resample(raw, rate, int(stt_rate))
             # Vrai contenu parlé ? (évite de lancer Whisper sur du silence)
             if not self._speech_seen or mono16.size < 1600:
                 self._set_state("idle", note="trop court")
@@ -271,11 +305,56 @@ class VoiceService:
                     "latency_ms": round(result.latency_ms, 1),
                     "model": result.model,
                     "device": result.device,
+                    "language": getattr(result, "language", "fr"),
+                    "confidence": round(float(getattr(result, "confidence", 1.0)), 3),
+                    "uncertain": bool(getattr(result, "uncertain", False)),
+                    "input_rate": rate,
+                    "stt_rate": int(stt_rate),
+                    "resampled": int(rate) != int(stt_rate),
                 }
             )
             if not text:
                 self._set_state("idle", note="rien compris")
                 return
+
+            # Confirmation vocale en cas de doute sur la transcription.
+            if self._pending_confirmation is not None:
+                kind = self._confirmation_kind(text)
+                if kind == "yes":
+                    text = self._pending_confirmation
+                    self._pending_confirmation = None
+                elif kind == "no":
+                    self._pending_confirmation = None
+                    self._last_transcript = ""
+                    self._bus.publish(
+                        {
+                            "type": "assistant_reply",
+                            "text": "Très bien, je n'ai rien fait.",
+                            "source": "voice",
+                            "action": "transcript_cancelled",
+                        }
+                    )
+                    self._set_state("idle", note="transcription annulée")
+                    return
+                else:
+                    self._pending_confirmation = None
+            elif bool(getattr(result, "uncertain", False)):
+                self._pending_confirmation = text
+                prompt = f"J'ai entendu « {text} ». Est-ce bien ça ?"
+                self._bus.publish(
+                    {
+                        "type": "assistant_reply",
+                        "text": prompt,
+                        "source": "voice",
+                        "action": "confirm_transcript",
+                        "data": {"transcript": text, "confidence": round(float(getattr(result, "confidence", 0.0)), 3)},
+                    }
+                )
+                self._set_state("idle", note="confirmation demandée")
+                if self.tts.available and self._settings_provider().audio.voice_answers:
+                    await self.speak_reply(prompt)
+                return
+
             self._set_state("thinking")
             reply = await self._assistant.handle_text(text, source="voice")
             self._set_state("idle")
@@ -358,8 +437,18 @@ class VoiceService:
             "tts_voice": audio.tts_voice,
             "tts_available": self.tts.available,
             "sample_rate": audio.sample_rate,
+            "input_rate": audio.sample_rate,
+            "stt_rate": audio.stt_rate,
+            "resampling": audio.sample_rate != audio.stt_rate,
+            "input_device": audio.input_device,
+            "vad_threshold": audio.vad_threshold,
+            "calibrated_vad_threshold": round(self._calibrated_threshold, 5),
+            "noise_floor": round(self._noise_floor, 5),
+            "silence_ms": audio.silence_ms,
+            "max_record_s": audio.max_record_s,
             "paused": self._paused,
             "transcript": self._last_transcript,
+            "pending_confirmation": self._pending_confirmation,
             "mic_level": round(mic_level, 4),
             "output_device": out_dev,
             "output_device_name": out_name,

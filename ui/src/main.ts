@@ -123,7 +123,7 @@ interface StatusPayload {
   gesture: Partial<Snapshot>;
   settings: {
     gestures: GestureSettings;
-    audio?: { voice_answers?: boolean };
+    audio?: { voice_answers?: boolean; silence_ms?: number; max_record_s?: number };
     agent?: AgentSettings;
   };
   voice?: Record<string, unknown> & { state?: string; paused?: boolean };
@@ -710,6 +710,8 @@ const settingsModal = el<HTMLElement>("settings-modal");
 const selInput = el<HTMLSelectElement>("s-audio-input");
 const selOutput = el<HTMLSelectElement>("s-audio-output");
 const inVoiceAnswers = el<HTMLInputElement>("s-audio-answers");
+const inSilenceMs = el<HTMLInputElement>("s-audio-silence");
+const inMaxRecord = el<HTMLInputElement>("s-audio-max");
 
 interface AudioDevice {
   index: number;
@@ -771,6 +773,11 @@ async function openSettingsModal(): Promise<void> {
     if (data.error) throw new Error(data.error);
     fillDeviceSelect(selInput, data.inputs, data.current.input);
     fillDeviceSelect(selOutput, data.outputs, data.current.output);
+    const status = (await apiJson("/api/status")) as any;
+    const audioSettings = status?.settings?.audio || {};
+    if (typeof audioSettings.voice_answers === "boolean") inVoiceAnswers.checked = audioSettings.voice_answers;
+    if (typeof audioSettings.silence_ms === "number") inSilenceMs.value = String(audioSettings.silence_ms);
+    if (typeof audioSettings.max_record_s === "number") inMaxRecord.value = String(audioSettings.max_record_s);
   } catch {
     selInput.innerHTML = `<option>indisponible</option>`;
     selOutput.innerHTML = `<option>indisponible</option>`;
@@ -791,7 +798,15 @@ async function applyAudioSettings(): Promise<void> {
     const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ audio: { input_device: input, output_device: output, voice_answers: inVoiceAnswers.checked } }),
+      body: JSON.stringify({
+        audio: {
+          input_device: input,
+          output_device: output,
+          voice_answers: inVoiceAnswers.checked,
+          silence_ms: Math.max(200, Math.min(5000, Number(inSilenceMs.value) || 1200)),
+          max_record_s: Math.max(1, Math.min(60, Number(inMaxRecord.value) || 60)),
+        },
+      }),
     });
     if (!res.ok) throw new Error(await res.text());
     closeSettingsModal();
@@ -866,8 +881,16 @@ function handleHello(msg: ServerMessage): void {
     applySnapshot(status.gesture as Snapshot);
   }
   setMenuOpen(Boolean(status.menu?.menu_open));
-  if (status.settings.audio && typeof status.settings.audio.voice_answers === "boolean") {
-    inVoiceAnswers.checked = status.settings.audio.voice_answers;
+  if (status.settings.audio) {
+    if (typeof status.settings.audio.voice_answers === "boolean") {
+      inVoiceAnswers.checked = status.settings.audio.voice_answers;
+    }
+    if (typeof status.settings.audio.silence_ms === "number") {
+      inSilenceMs.value = String(status.settings.audio.silence_ms);
+    }
+    if (typeof status.settings.audio.max_record_s === "number") {
+      inMaxRecord.value = String(status.settings.audio.max_record_s);
+    }
   }
   if (status.voice) {
     setVoiceState(String((status.voice as any).state ?? "off"), status.voice as any);
@@ -957,6 +980,14 @@ function handleMessage(msg: ServerMessage): void {
       break;
     case "settings_updated":
       applySettingsToForm((msg.settings as { gestures: GestureSettings }).gestures);
+      {
+        const audio = (msg.settings as any)?.audio;
+        if (audio) {
+          if (typeof audio.voice_answers === "boolean") inVoiceAnswers.checked = audio.voice_answers;
+          if (typeof audio.silence_ms === "number") inSilenceMs.value = String(audio.silence_ms);
+          if (typeof audio.max_record_s === "number") inMaxRecord.value = String(audio.max_record_s);
+        }
+      }
       break;
     case "emergency_stop":
       agentEmergency = Boolean(msg.active);
@@ -1050,7 +1081,12 @@ function handleAppEvent(msg: ServerMessage): void {
 function handleTranscript(msg: ServerMessage): void {
   const t = String(msg.text ?? "");
   const tr = document.getElementById("transcript") as HTMLElement | null;
-  if (tr) tr.textContent = t;
+  if (!tr) return;
+  const uncertain = Boolean((msg as any).uncertain);
+  const confidence = Number((msg as any).confidence ?? 1);
+  const suffix = uncertain ? " — à confirmer" : (confidence < 0.99 ? ` (${Math.round(confidence * 100)} %)` : "");
+  tr.textContent = t ? `${t}${suffix}` : "";
+  tr.classList.toggle("uncertain", uncertain);
 }
 
 function handleAssistantReply(msg: ServerMessage): void {
@@ -1359,7 +1395,20 @@ function bindScene3DToolbar() {
   });
   el("btn-scene-new").addEventListener("click", async () => {
     if (!scene3dMod) return;
-    try { await scene3dMod.saveScene("scene"); await scene3dMod.loadScene("scene"); toast("Nouvelle scène", "success"); } catch { toast("Échec", "warn"); }
+    if (!confirm("Créer une nouvelle scène vide ? L'historique permet d'annuler.")) return;
+    try {
+      await (scene3dMod as any).clearScene?.();
+      toast("Nouvelle scène", "success");
+    } catch { toast("Échec", "warn"); }
+  });
+  el("btn-scene-trash").addEventListener("click", async () => {
+    if (!scene3dMod) return;
+    try { await (scene3dMod as any).deleteSelected?.(); toast("Objet supprimé", "success"); } catch { toast("Aucun objet sélectionné", "warn"); }
+  });
+  el("btn-scene-clear").addEventListener("click", async () => {
+    if (!scene3dMod) return;
+    if (!confirm("Vider toute la scène ? Tu pourras annuler avec « Annule ».")) return;
+    try { await (scene3dMod as any).clearScene?.(); toast("Scène vidée", "success"); } catch { toast("Échec", "warn"); }
   });
   el("btn-scene-import").addEventListener("click", () => {
     const input = document.createElement("input");
@@ -1381,9 +1430,16 @@ function bindScene3DToolbar() {
 // Bouton delete sélection (ajouté dynamiquement si présent)
 // Liaison au clavier Suppr dans la scène
 window.addEventListener("keydown", (ev) => {
+  if (isTypingTarget(ev.target)) return;
   if (currentPage === "scene" && scene3dMod && (ev.key === "Delete" || ev.key === "Backspace")) {
     ev.preventDefault();
     scene3dMod.deleteSelected?.();
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && currentPage === "scene" && scene3dMod) {
+    void refreshScene3D();
   }
 });
 

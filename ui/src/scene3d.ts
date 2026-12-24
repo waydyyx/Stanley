@@ -157,6 +157,8 @@ export function createScene3D(
   let camImg: HTMLImageElement | null = null;
   let api: Scene3DApi | null = opts.api ?? null;
   let currentMode = "lab";
+  let lastState: Scene3DState | null = null;
+  let contextTargetId: number | null = null;
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x02050a);
@@ -229,6 +231,22 @@ export function createScene3D(
     camImg = null;
   }
 
+  function startARScreenPanel() {
+    const panel = document.getElementById("scene-ar-panel");
+    const img = document.getElementById("scene-ar-cam") as HTMLImageElement | null;
+    if (!panel || !img) return;
+    panel.hidden = false;
+    img.src = `/api/camera/preview.mjpeg?t=${Date.now()}`;
+  }
+
+  function stopARScreenPanel() {
+    const panel = document.getElementById("scene-ar-panel");
+    const img = document.getElementById("scene-ar-cam") as HTMLImageElement | null;
+    if (!panel) return;
+    panel.hidden = true;
+    if (img) img.removeAttribute("src");
+  }
+
   // ---------- Cycle de vie ----------
   function init() {
     scene.add(transformControls.getHelper());
@@ -242,6 +260,7 @@ export function createScene3D(
     disposed = true;
     window.removeEventListener("resize", onResize);
     stopARVideo();
+    stopARScreenPanel();
     transformControls.detach();
     while (scene.children.length > 0) scene.remove(scene.children[0]);
     objectsMap.clear();
@@ -272,6 +291,7 @@ export function createScene3D(
     scene.fog = ar ? null : (mode === "lab" ? new THREE.FogExp2(0x02050a, 0.04) : new THREE.FogExp2(0x02050a, 0.02));
 
     if (mode === "ar_cam") {
+      stopARScreenPanel();
       startARVideo();
       // Vue depuis la caméra réelle : on place la Three caméra en avant du repère.
       camera.position.set(0, 2.5, 10);
@@ -279,12 +299,14 @@ export function createScene3D(
       controls.enabled = false;
     } else if (mode === "ar_screen") {
       stopARVideo();
+      startARScreenPanel();
       camera.position.set(3, 2, 4);
       camera.lookAt(0, 0, 0);
       controls.enabled = true;
     } else {
       // LAB
       stopARVideo();
+      stopARScreenPanel();
       camera.position.set(3, 2, 4);
       camera.lookAt(0, 0, 0);
       controls.enabled = true;
@@ -299,6 +321,7 @@ export function createScene3D(
     if (grab) return; // pas de reconstruction pendant une prise
     if (rebuilding) return;
     rebuilding = true;
+    lastState = state;
     try {
       currentMode = state.mode || currentMode;
       setModeUI(state.mode || currentMode);
@@ -369,8 +392,101 @@ export function createScene3D(
   }
 
   function updateSelectionUI() {
-    // Mis à jour via main.ts qui lit getSelectedId ; pas de DOM ici.
+    const state = lastState;
+    const hierarchy = document.getElementById("scene-hierarchy");
+    if (hierarchy && state) {
+      hierarchy.innerHTML = "";
+      if (!state.objects.length) {
+        const empty = document.createElement("div");
+        empty.className = "hier-empty";
+        empty.textContent = "Scène vide";
+        hierarchy.appendChild(empty);
+      }
+      for (const o of state.objects) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "hier-item" + (o.id === selectedId ? " selected" : "");
+        row.dataset.id = String(o.id);
+        row.innerHTML = `<span class="hier-kind">${o.kind}</span><span>${o.name}</span>`;
+        row.addEventListener("click", () => selectObject(o.id));
+        row.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          selectObject(o.id);
+          showContextMenu(ev.clientX, ev.clientY, o.id);
+        });
+        hierarchy.appendChild(row);
+      }
+    }
+    const props = document.getElementById("scene-properties");
+    if (props) {
+      const obj = state?.objects.find((o) => o.id === selectedId) || null;
+      if (!obj) {
+        props.innerHTML = `<div class="prop-empty">Aucun objet sélectionné.</div>`;
+      } else {
+        const pos = obj.position.map((v) => v.toFixed(2)).join(", ");
+        const rot = obj.rotation.map((v) => Math.round(v)).join(", ");
+        const scl = obj.scale.map((v) => v.toFixed(2)).join(", ");
+        props.innerHTML = `
+          <div class="prop-row"><span>Nom</span><b>${obj.name}</b></div>
+          <div class="prop-row"><span>Type</span><b>${obj.kind}</b></div>
+          <div class="prop-row"><span>ID</span><b>${obj.id}</b></div>
+          <div class="prop-row"><span>Position</span><b>${pos}</b></div>
+          <div class="prop-row"><span>Rotation (°)</span><b>${rot}</b></div>
+          <div class="prop-row"><span>Échelle</span><b>${scl}</b></div>
+          <div class="prop-row"><span>Couleur</span><b><i class="prop-swatch" style="background:${obj.material?.color || "#3fe3ff"}"></i>${obj.material?.color || "–"}</b></div>
+          <button id="btn-prop-delete" class="ghost danger small">🗑 Supprimer cet objet</button>`;
+        document.getElementById("btn-prop-delete")?.addEventListener("click", () => { void deleteSelected(); });
+      }
+    }
+    document.querySelectorAll<HTMLElement>(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === currentMode));
   }
+
+  function showContextMenu(x: number, y: number, id: number | null) {
+    const menu = document.getElementById("scene-context-menu");
+    if (!menu) return;
+    contextTargetId = id;
+    menu.hidden = false;
+    menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - 180))}px`;
+    menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - 80))}px`;
+  }
+
+  function hideContextMenu() {
+    const menu = document.getElementById("scene-context-menu");
+    if (menu) menu.hidden = true;
+  }
+
+  function pickObjectAtClient(clientX: number, clientY: number): number | null {
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const nx = (clientX - rect.left) / rect.width;
+    const ny = (clientY - rect.top) / rect.height;
+    pointer.set(nx * 2 - 1, -(ny * 2 - 1));
+    raycaster.setFromCamera(pointer, camera);
+    const hit = raycaster.intersectObjects(Array.from(objectsMap.values()), true)[0];
+    if (!hit) return null;
+    let node: THREE.Object3D | null = hit.object;
+    while (node) {
+      if (node.userData?.serverId !== undefined) return node.userData.serverId as number;
+      node = node.parent;
+    }
+    return null;
+  }
+
+  renderer.domElement.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    const id = pickObjectAtClient(ev.clientX, ev.clientY);
+    if (id != null) selectObject(id);
+    showContextMenu(ev.clientX, ev.clientY, id ?? selectedId);
+  });
+  document.addEventListener("click", (ev) => {
+    const menu = document.getElementById("scene-context-menu");
+    if (menu && !menu.contains(ev.target as Node)) hideContextMenu();
+  });
+  document.getElementById("scene-ctx-delete")?.addEventListener("click", () => {
+    const id = contextTargetId ?? selectedId;
+    hideContextMenu();
+    if (id != null) void deleteObjectById(id);
+  });
 
   function getSelectedId(): number | null { return selectedId; }
 
@@ -418,7 +534,7 @@ export function createScene3D(
   // ---------- Manipulation à une ou deux mains ----------
   const pinched = [false, false];
   const dots: HTMLDivElement[] = [];
-  let grab: { n: number; obj: THREE.Object3D; pos: THREE.Vector3; scale: THREE.Vector3; rotZ: number; hit: THREE.Vector3; dist: number; angle: number } | null = null;
+  let grab: { n: number; obj: THREE.Object3D; pos: THREE.Vector3; scale: THREE.Vector3; rotZ: number; hit: THREE.Vector3; dist: number; angle: number; lastPx?: THREE.Vector2 } | null = null;
 
   // Point de l'image caméra -> pixels du viewport (l'image est recadrée en "cover").
   function toPixels(p: number[]): THREE.Vector2 {
@@ -451,6 +567,20 @@ export function createScene3D(
   function release() {
     if (!grab) return;
     const o = grab.obj;
+    const px = grab.lastPx;
+    const trash = document.getElementById("scene-trash");
+    const sid = o.userData.serverId as number | undefined;
+    if (px && trash && sid != null) {
+      const rr = trash.getBoundingClientRect();
+      const vr = renderer.domElement.getBoundingClientRect();
+      const cx = vr.left + px.x;
+      const cy = vr.top + px.y;
+      if (cx >= rr.left && cx <= rr.right && cy >= rr.top && cy <= rr.bottom) {
+        grab = null;
+        void deleteObjectById(sid);
+        return;
+      }
+    }
     grab = null;
     void api?.patch(`/api/scene3d/objects/${o.userData.serverId}`, {
       position: o.position.toArray(),
@@ -494,9 +624,10 @@ export function createScene3D(
       if (!obj && two) obj = objectAt(active[0]) ?? objectAt(active[1]) ?? (selectedId != null ? objectsMap.get(selectedId) ?? null : null);
       if (!obj) return;
       if (!grab) selectObject(obj.userData.serverId);
-      grab = { n: active.length, obj, pos: obj.position.clone(), scale: obj.scale.clone(), rotZ: obj.rotation.z, hit: pointOnPlane(mid, obj.position), dist, angle };
+      grab = { n: active.length, obj, pos: obj.position.clone(), scale: obj.scale.clone(), rotZ: obj.rotation.z, hit: pointOnPlane(mid, obj.position), dist, angle, lastPx: mid.clone() };
       return;
     }
+    grab.lastPx = mid.clone();
     const o = grab.obj;
     o.position.copy(grab.pos).add(pointOnPlane(mid, grab.pos).sub(grab.hit));
     if (two) {
@@ -540,13 +671,29 @@ export function createScene3D(
     } catch (e) { console.warn("addPrimitive", e); }
   }
 
-  async function deleteSelected() {
-    if (!api || selectedId == null) return;
+  async function deleteObjectById(id: number) {
+    if (!api || id == null) return;
     try {
-      await api.del(`/api/scene3d/objects/${selectedId}`);
+      await api.del(`/api/scene3d/objects/${id}`);
+      if (opts.onObjectAdded) opts.onObjectAdded();
+      if (selectedId === id) selectObject(null);
+    } catch (e) { console.warn("deleteObjectById", e); }
+  }
+
+  async function deleteSelected() {
+    if (selectedId == null) return;
+    await deleteObjectById(selectedId);
+  }
+
+  async function clearScene() {
+    if (!api) return;
+    const state = await api.getState();
+    if (!state.objects.length) return;
+    try {
+      await api.post("/api/scene3d/action", { action: "reset" });
       if (opts.onObjectAdded) opts.onObjectAdded();
       selectObject(null);
-    } catch (e) { console.warn("deleteSelected", e); }
+    } catch (e) { console.warn("clearScene", e); }
   }
 
   async function undoRedo(action: "undo" | "redo") {
@@ -637,6 +784,8 @@ export function createScene3D(
   (publicAPI as any).getSelectedId = getSelectedId;
   (publicAPI as any).addPrimitive = addPrimitive;
   (publicAPI as any).deleteSelected = deleteSelected;
+  (publicAPI as any).deleteObjectById = deleteObjectById;
+  (publicAPI as any).clearScene = clearScene;
   (publicAPI as any).undoRedo = undoRedo;
   (publicAPI as any).importFile = importFile;
   (publicAPI as any).exportGLB = exportGLB;

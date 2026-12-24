@@ -81,7 +81,36 @@ _RE_SCENE_REDO = re.compile(r"^\s*(r[ée]tablis|r[ée]tablir|refais|refaire|annu
 _RE_SCENE_SAVE = re.compile(r"^\s*(?:sauvegarde|enregistre|sauve)\s+(?:la\s+)?sc[èe]ne(?:\s+(?:sous\s+le\s+nom|nomm[ée]e?|comme)?\s*(.+))?$", re.I)
 _RE_SCENE_LOAD = re.compile(r"^\s*(?:charge|ouvre|restaure)\s+(?:la\s+)?sc[èe]ne\s+(.+)$", re.I)
 _RE_SCENE_NEW = re.compile(r"^\s*(?:nouvelle\s+sc[èe]ne|c[ée]e\s+une\s+nouvelle\s+sc[èe]ne)\b", re.I)
-_RE_SCENE_DELETE = re.compile(r"^\s*(?:supprime|efface|enl[èe]ve)\s+(?:l['’]objet\s+)?s[ée]lectionn[ée]?\b", re.I)
+_RE_SCENE_DELETE = re.compile(r"^\s*(?:supprime|efface|enl[èe]ve|retire)\s+(?:l['’]objet\s+)?s[ée]lectionn[ée]?\b", re.I)
+_RE_SCENE_CLEAR = re.compile(
+    r"^\s*(?:vide|efface|supprime|enl[èe]ve)\s+(?:(?:toute|tous)\s+)?(?:la\s+)?sc[èe]ne\b|"
+    r"^\s*(?:supprime|efface|enl[èe]ve)\s+tous\s+les\s+objets\b",
+    re.I,
+)
+_RE_SCENE_DELETE_NAMED = re.compile(
+    r"^\s*(?:supprime|efface|enl[èe]ve|retire)\s+(?:l['’]objet\s+)?(.+?)\s*$",
+    re.I,
+)
+_RE_SCENE_SELECT = re.compile(
+    r"^\s*(?:s[ée]lectionne|choisis|pointe|prends)\s+(?:l['’]objet\s+)?(.+?)\s*$",
+    re.I,
+)
+_RE_SCENE_SCALE_UP = re.compile(
+    r"^\s*(?:agrandis|agrandir|grossis|augmente)\s+(?:la\s+taille\s+(?:de|du|des)\s+)?(.+?)\s*$",
+    re.I,
+)
+_RE_SCENE_SCALE_DOWN = re.compile(
+    r"^\s*(?:r[ée]duis|r[ée]duire|rapetisse|rapetisser|diminue|r[ée]tr[ée]cis)\s+(?:la\s+taille\s+(?:de|du|des)\s+)?(.+?)\s*$",
+    re.I,
+)
+_RE_SCENE_ROTATE = re.compile(
+    r"^\s*(?:tourne|pivote|fais\s+tourner|fais\s+pivoter)\s+(.+?)\s+(?:de|d['’])\s*(-?\d+(?:[.,]\d+)?)\s*(?:degr[ée]s?|°)?\s*$",
+    re.I,
+)
+_RE_SCENE_COLOR = re.compile(
+    r"^\s*(?:change|mets|colore)\s+(?:la\s+couleur\s+)?(?:de\s+)?(?:l['’]objet\s+)?(.+?)\s+en\s+([a-zàâçéèêëîïôûùüÿœ]+)\s*$",
+    re.I,
+)
 _RE_SCENE_MODE = re.compile(r"^\s*(?:passe|mets|mode)\s+(?:en\s+)?mode\s+(lab|ar\s*cam[ée]ra|ar\s*cam|ar\s*[ée]cran|ar\s*screen)\b", re.I)
 
 
@@ -143,13 +172,24 @@ class Assistant:
             return AssistantReply("Je n'ai rien entendu.", source="local")
 
         # Confirmation en attente ?
-        if self._pending_action in ("delete_notes", "delete_note"):
+        if self._pending_action in ("delete_notes", "delete_note", "clear_scene"):
             action = self._pending_action
             note_id = self._pending_note_id
             self._pending_action = None
             self._pending_note_id = None
             if _RE_YES.match(text):
-                if action == "delete_note" and note_id is not None:
+                if action == "clear_scene" and self._scene is not None:
+                    try:
+                        state = self._scene.reset(scene_name=self._scene.state().get("scene") or "scene")
+                        reply = AssistantReply(
+                            "Scène vidée. Dis « annule » pour la restaurer.",
+                            source="local",
+                            action="scene_cleared",
+                            data={"state": state},
+                        )
+                    except Exception:  # noqa: BLE001
+                        reply = AssistantReply("Impossible de vider la scène.", source="local", action="noop")
+                elif action == "delete_note" and note_id is not None:
                     ok = self.store.delete_note(note_id)
                     reply = AssistantReply(
                         "Note supprimée." if ok else "Cette note n'existe déjà plus.",
@@ -370,6 +410,20 @@ class Assistant:
                     return AssistantReply("Action rétablie.", source="local", action="scene_redo")
                 except Exception:  # noqa: BLE001
                     return AssistantReply("Il n'y a aucune action à rétablir.", source="local", action="noop")
+            if _RE_SCENE_CLEAR.search(text):
+                try:
+                    count = len(self._scene.state().get("objects") or [])
+                except Exception:  # noqa: BLE001
+                    count = 0
+                if count == 0:
+                    return AssistantReply("La scène est déjà vide.", source="local", action="noop")
+                self._pending_action = "clear_scene"
+                return AssistantReply(
+                    f"La scène contient {count} objet(s). Veux-tu vraiment tout supprimer ?",
+                    source="local",
+                    action="confirm_clear_scene",
+                    data={"count": count},
+                )
             if _RE_SCENE_DELETE.search(text):
                 if self._scene.state().get("selected_id") is None:
                     return AssistantReply("Aucun objet n'est sélectionné.", source="local", action="noop")
@@ -378,6 +432,118 @@ class Assistant:
                     return AssistantReply("Objet sélectionné supprimé.", source="local", action="scene_object_deleted")
                 except Exception:  # noqa: BLE001
                     return AssistantReply("Impossible de supprimer l'objet sélectionné.", source="local", action="noop")
+
+            def _scene_error(exc: Exception, target: str) -> AssistantReply:
+                msg = str(exc)
+                if msg.startswith("objet_ambigu"):
+                    return AssistantReply(
+                        "Plusieurs objets correspondent. Précise lequel tu veux.",
+                        source="local",
+                        action="scene_object_ambiguous",
+                        data={"error": msg, "target": target},
+                    )
+                if msg.startswith("objet_introuvable") or msg == "scene_vide":
+                    return AssistantReply(
+                        f"Je ne trouve pas « {target} » dans la scène.",
+                        source="local",
+                        action="scene_object_not_found",
+                        data={"error": msg, "target": target},
+                    )
+                return AssistantReply(
+                    "Je n'ai pas pu appliquer cette action sur la scène.",
+                    source="local",
+                    action="scene_error",
+                    data={"error": msg, "target": target},
+                )
+
+            m_named_delete = _RE_SCENE_DELETE_NAMED.search(text)
+            if m_named_delete:
+                target = m_named_delete.group(1).strip(" ?!.,;\"'«»")
+                if target and not target.startswith("la scène"):
+                    try:
+                        self._scene.delete_object(name=target)
+                        return AssistantReply(
+                            f"J'ai supprimé « {target} ». Dis « annule » pour le restaurer.",
+                            source="local",
+                            action="scene_object_deleted",
+                            data={"target": target},
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        return _scene_error(exc, target)
+
+            m_scale_up = _RE_SCENE_SCALE_UP.search(text)
+            m_scale_down = _RE_SCENE_SCALE_DOWN.search(text)
+            if m_scale_up or m_scale_down:
+                match = m_scale_up or m_scale_down
+                target = str(match.group(1)).strip(" ?!.,;\"'«»")
+                factor = 1.25 if m_scale_up else 0.8
+                try:
+                    result = self._scene.scale_object(name=target, factor=factor)
+                    objects = result.get("objects") or []
+                    name = objects[0].get("name") if objects else target
+                    verb = "agrandi" if m_scale_up else "réduit"
+                    return AssistantReply(
+                        f"J'ai {verb} « {name} ».",
+                        source="local",
+                        action="scene_object_scaled",
+                        data={"target": target, "factor": factor},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return _scene_error(exc, target)
+
+            m_rotate = _RE_SCENE_ROTATE.search(text)
+            if m_rotate:
+                target = m_rotate.group(1).strip(" ?!.,;\"'«»")
+                raw_deg = m_rotate.group(2).replace(",", ".")
+                try:
+                    deg = float(raw_deg)
+                except ValueError:
+                    deg = 90.0
+                try:
+                    result = self._scene.rotate_object(name=target, axis="y", degrees=deg)
+                    objects = result.get("objects") or []
+                    name = objects[0].get("name") if objects else target
+                    return AssistantReply(
+                        f"J'ai tourné « {name} » de {deg:g} degrés autour de l'axe vertical.",
+                        source="local",
+                        action="scene_object_rotated",
+                        data={"target": target, "degrees": deg, "axis": "y"},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return _scene_error(exc, target)
+
+            m_select = _RE_SCENE_SELECT.search(text)
+            if m_select and not _RE_SCENE_DELETE.search(text):
+                target = m_select.group(1).strip(" ?!.,;\"'«»")
+                try:
+                    result = self._scene.select_object(name=target)
+                    selected = result.get("selected") or {}
+                    return AssistantReply(
+                        f"J'ai sélectionné « {selected.get('name', target)} ».",
+                        source="local",
+                        action="scene_object_selected",
+                        data={"target": target, "id": selected.get("id")},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return _scene_error(exc, target)
+
+            m_color = _RE_SCENE_COLOR.search(text)
+            if m_color:
+                target = m_color.group(1).strip(" ?!.,;\"'«»")
+                color = m_color.group(2).strip()
+                try:
+                    result = self._scene.set_material(name=target, color=color)
+                    objects = result.get("objects") or []
+                    name = objects[0].get("name") if objects else target
+                    return AssistantReply(
+                        f"J'ai changé la couleur de « {name} » en {color}.",
+                        source="local",
+                        action="scene_object_colored",
+                        data={"target": target, "color": color},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return _scene_error(exc, target)
+
             m_mode = _RE_SCENE_MODE.search(text)
             if m_mode:
                 raw = m_mode.group(1).lower().replace(" ", "")

@@ -354,20 +354,43 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
                         "search_moves_used": search["moves"], "search_max_moves": search["max_moves"],
                         "position": _position_dict(ctx),
                     }
+        before = _position_dict(ctx)
+        limits = ctx.camera.limits
         if dir_ in ("left", "right"):
-            delta = min(30.0, amount)
-            pan = delta if dir_ == "left" else -delta
-            tilt = 0.0
+            axis = "pan"
+            sign = 1.0 if dir_ == "left" else -1.0
+            step_max = 30.0
+            lo, hi = float(limits["pan_min"]), float(limits["pan_max"])
         else:
-            delta = min(20.0, amount)
-            pan = 0.0
-            tilt = delta if dir_ == "up" else -delta
-        result = ctx.camera.move(
-            owner="agent:move_camera",
-            priority=Priority.EXPLICIT,
-            pan=pan,
-            tilt=tilt,
-        )
+            axis = "tilt"
+            sign = 1.0 if dir_ == "up" else -1.0
+            step_max = 20.0
+            lo, hi = float(limits["tilt_min"]), float(limits["tilt_max"])
+        start = float(before.get(axis, 0.0))
+        requested_target = start + sign * amount
+        target = max(lo, min(hi, requested_target))
+        limit_hit = abs(requested_target - target) > 0.05
+        remaining = target - start
+        result: dict[str, Any] = {"ok": False, "reason": "mouvement_non_execute", "position": dict(before)}
+        steps = 0
+        previous = start
+        while abs(remaining) > 1e-6 and steps < 200:
+            step = max(-step_max, min(step_max, remaining))
+            result = ctx.camera.move(
+                owner="agent:move_camera",
+                priority=Priority.EXPLICIT,
+                pan=step if axis == "pan" else 0.0,
+                tilt=step if axis == "tilt" else 0.0,
+            )
+            steps += 1
+            if not result.get("ok"):
+                break
+            pos = result.get("position") or _position_dict(ctx)
+            now_val = float(pos.get(axis, previous))
+            if abs(now_val - previous) < 1e-9:
+                break
+            previous = now_val
+            remaining = target - now_val
         if result.get("ok"):
             with ctx.lock:
                 if ctx.search is not None:
@@ -375,8 +398,33 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
                     search_counted = True
                     result["search_moves_used"] = ctx.search["moves"]
                     result["search_max_moves"] = ctx.search["max_moves"]
+        after = _position_dict(ctx)
+        actual_pan = round(float(after.get("pan", 0.0)) - float(before.get("pan", 0.0)), 2)
+        actual_tilt = round(float(after.get("tilt", 0.0)) - float(before.get("tilt", 0.0)), 2)
         result["direction"] = dir_
-        result["applied_degrees"] = {"pan": round(pan, 1), "tilt": round(tilt, 1)}
+        result["requested_degrees"] = round(amount, 2)
+        result["applied_degrees"] = {"pan": actual_pan, "tilt": actual_tilt}
+        result["reached_position"] = {
+            "pan": round(float(after.get("pan", 0.0)), 2),
+            "tilt": round(float(after.get("tilt", 0.0)), 2),
+        }
+        result["steps"] = steps
+        result["limit_reached"] = bool(result.get("ok")) and limit_hit
+        if result.get("ok"):
+            if axis == "pan":
+                angle = actual_pan
+                direction_label = "gauche" if angle >= 0 else "droite"
+                result["message"] = (
+                    f"Caméra déplacée de {abs(angle):.1f}° vers {direction_label} "
+                    f"(pan réel {result['reached_position']['pan']:.1f}°)."
+                )
+            else:
+                angle = actual_tilt
+                direction_label = " haut" if angle >= 0 else " bas"
+                result["message"] = (
+                    f"Caméra déplacée de {abs(angle):.1f}° vers le{direction_label} "
+                    f"(tilt réel {result['reached_position']['tilt']:.1f}°)."
+                )
         if search_counted:
             result["search"] = True
         return result

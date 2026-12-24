@@ -48,6 +48,30 @@ COLOR_NAMES = {
     "argent": "#c0c0c0",
 }
 
+KIND_SYNONYMS = {
+    "box": {"box", "cube", "boite", "caisse", "pave", "parallelepipede"},
+    "sphere": {"sphere", "boule", "ballon", "globe"},
+    "cylinder": {"cylinder", "cylindre", "tube", "poteau", "colonne"},
+    "cone": {"cone", "pointe", "cornet"},
+    "plane": {"plane", "plan", "sol", "plateau"},
+    "torus": {"torus", "tore", "anneau", "donut"},
+    "group": {"group", "groupe", "ensemble"},
+    "imported": {"imported", "importe", "modele", "model", "fichier", "glb", "obj"},
+}
+TEMPLATE_SYNONYMS = {
+    "robot": {"robot", "automate"},
+    "maison": {"maison", "house"},
+    "piscine": {"piscine", "pool"},
+    "chaise": {"chaise", "chair", "siege"},
+    "table": {"table", "bureau"},
+    "arbre": {"arbre", "tree"},
+}
+_REF_FILLERS = {
+    "le", "la", "les", "un", "une", "des", "de", "du", "d", "l", "objet",
+    "objets", "celui", "celle", "ce", "cette", "qui", "est", "au", "aux",
+    "mon", "ma", "mes", "ton", "ta", "tes", "son", "sa", "ses",
+}
+
 
 class Scene3DError(RuntimeError):
     """Erreur métier validée, renvoyée telle quelle à l'agent ou à l'API."""
@@ -310,6 +334,42 @@ class SceneStore:
         return state
 
     # ------------------------------------------------------------- recherche
+    @staticmethod
+    def _ambiguous_error(candidates: list[dict[str, Any]]) -> Scene3DError:
+        cands = [{"id": o["id"], "name": o["name"], "kind": o.get("kind")} for o in candidates[:8]]
+        return Scene3DError(f"objet_ambigu:{json.dumps(cands, ensure_ascii=False)}")
+
+    @staticmethod
+    def _matches_kind(obj: dict[str, Any], token: str) -> bool:
+        kind = str(obj.get("kind") or "")
+        template = _norm(obj.get("template") or "")
+        for canonical, synonyms in KIND_SYNONYMS.items():
+            if token in synonyms:
+                if kind == canonical:
+                    return True
+                if canonical == "group" and obj.get("template") == "group":
+                    return True
+                if canonical == "imported" and obj.get("model_url"):
+                    return True
+        for canonical, synonyms in TEMPLATE_SYNONYMS.items():
+            if token in synonyms and (template == canonical or kind == canonical):
+                return True
+        return False
+
+    @staticmethod
+    def _matches_color(obj: dict[str, Any], token: str) -> bool:
+        material = obj.get("material") if isinstance(obj.get("material"), dict) else {}
+        color = str(material.get("color") or "").lower()
+        wanted = COLOR_NAMES.get(token)
+        if wanted is not None:
+            return color == wanted.lower()
+        if token.startswith("#") and len(token) in (4, 7):
+            try:
+                return _color(token, color) == color
+            except Scene3DError:
+                return False
+        return False
+
     def _find_one_locked(self, ref: Any, *, required: bool = True) -> dict[str, Any] | None:
         if ref is None or (isinstance(ref, str) and not ref.strip()):
             if self._selected_id is not None:
@@ -332,18 +392,75 @@ class SceneStore:
             if required:
                 raise Scene3DError("reference_objet_vide")
             return None
+
+        # Sélection courante et « le dernier ».
+        selection_keys = {"selection", "selectionne", "selectionnee", "objet selectionne", "courant", "current"}
+        without_fillers = " ".join(t for t in query.split() if t not in _REF_FILLERS).strip()
+        if query in selection_keys or without_fillers in selection_keys:
+            if self._selected_id is not None:
+                for obj in self._objects:
+                    if obj["id"] == self._selected_id:
+                        return obj
+            if required:
+                raise Scene3DError("aucun_objet_selectionne")
+            return None
+        if query in {"dernier", "le dernier", "derniere", "la derniere", "last", "plus recent"}:
+            if self._objects:
+                return self._objects[-1]
+            if required:
+                raise Scene3DError("scene_vide")
+            return None
+
         exact = [o for o in self._objects if _norm(o["name"]) == query]
         if len(exact) == 1:
             return exact[0]
         if len(exact) > 1:
-            ids = [o["id"] for o in exact]
-            raise Scene3DError(f"objet_ambigu:{ids}")
+            raise self._ambiguous_error(exact)
+
+        tokens = [t for t in query.split() if t and t not in _REF_FILLERS]
+        want_last = any(t in {"dernier", "derniere", "last", "recent"} for t in tokens)
+        semantic_tokens = [t for t in tokens if t not in {"dernier", "derniere", "last", "recent"}]
+        if semantic_tokens:
+            kind_tokens = [t for t in semantic_tokens if any(t in s for s in KIND_SYNONYMS.values()) or any(t in s for s in TEMPLATE_SYNONYMS.values())]
+            color_tokens = [t for t in semantic_tokens if t in COLOR_NAMES]
+            name_tokens = [t for t in semantic_tokens if t not in kind_tokens and t not in color_tokens]
+
+            candidates: list[dict[str, Any]] = []
+            for obj in self._objects:
+                name_norm = _norm(obj.get("name") or "")
+                ok = True
+                for tok in kind_tokens:
+                    if not (self._matches_kind(obj, tok) or tok in name_norm):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                for tok in color_tokens:
+                    if not (self._matches_color(obj, tok) or tok in name_norm):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                for tok in name_tokens:
+                    if tok not in name_norm:
+                        ok = False
+                        break
+                if ok:
+                    candidates.append(obj)
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) > 1:
+                if want_last or (len(semantic_tokens) == 1 and semantic_tokens[0] in ("dernier", "last")):
+                    return candidates[-1]
+                raise self._ambiguous_error(candidates)
+
         partial = [o for o in self._objects if query in _norm(o["name"]) or _norm(o["name"]) in query]
         if len(partial) == 1:
             return partial[0]
         if len(partial) > 1:
-            cands = [{"id": o["id"], "name": o["name"]} for o in partial[:8]]
-            raise Scene3DError(f"objet_ambigu:{json.dumps(cands, ensure_ascii=False)}")
+            if any(t in {"dernier", "derniere", "last"} for t in query.split()):
+                return partial[-1]
+            raise self._ambiguous_error(partial)
         if required:
             raise Scene3DError(f"objet_introuvable:{ref}")
         return None
@@ -749,7 +866,7 @@ class SceneStore:
             if rotation is not None:
                 rot_abs = _vec3(rotation, "rotation")
                 for obj in targets:
-                    obj["rotation"] = [float(v) for v in rot_abs]
+                    obj["rotation"] = [round(float(v), 6) for v in rot_abs]
                     obj["updated_at"] = _now_iso()
                     changed.append(copy.deepcopy(obj))
             else:
@@ -760,14 +877,15 @@ class SceneStore:
                 if _norm(mode) in ("absolute", "absolu", "set", "definir"):
                     for obj in targets:
                         rot = list(obj["rotation"])
-                        rot[ax_idx] = deg
-                        obj["rotation"] = [_wrap_angle(v) for v in rot]
+                        rot[ax_idx] = round(deg, 6)
+                        obj["rotation"] = rot
                         obj["updated_at"] = _now_iso()
                         changed.append(copy.deepcopy(obj))
                 else:
                     for obj in targets:
                         rot = list(obj["rotation"])
-                        rot[ax_idx] = _wrap_angle(rot[ax_idx] + deg)
+                        # Conserve l'angle exact demandé (90, 180, 360, -270...).
+                        rot[ax_idx] = round(float(rot[ax_idx]) + deg, 6)
                         obj["rotation"] = rot
                         obj["updated_at"] = _now_iso()
                         changed.append(copy.deepcopy(obj))
@@ -1103,7 +1221,7 @@ class SceneStore:
                 _validate_position(pos)
                 obj["position"] = pos
             if rotation is not None:
-                obj["rotation"] = [_wrap_angle(v) for v in _vec3(rotation, "rotation")]
+                obj["rotation"] = [round(v, 6) for v in _vec3(rotation, "rotation")]
             if scale is not None:
                 scl = _vec3(scale, "echelle")
                 if any(v <= 0 or v > 1000 for v in scl):

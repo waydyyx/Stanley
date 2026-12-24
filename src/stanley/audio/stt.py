@@ -8,6 +8,7 @@ Aucun audio n'est envoyé à l'extérieur.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -19,6 +20,57 @@ from ..config import WHISPER_DIR
 
 logger = logging.getLogger("stanley.audio.stt")
 
+# Langue forcée : Stanley répond et comprend en français.
+FORCED_LANGUAGE = "fr"
+BEAM_SIZE = 5
+STT_MODEL_CHOICES = ("small", "medium", "large-v3-turbo")
+PROJECT_VOCABULARY = (
+    "Stanley, Dylan, scène 3D, cube, sphère, cylindre, cône, tore, plan, "
+    "LAB, AR CAM, AR SCREEN, Blender, modèle procédural, ancrage, hiérarchie"
+)
+
+
+def gpu_available() -> bool:
+    """Indique si CTranslate2 voit au moins un GPU CUDA, sans lever d'erreur."""
+    try:
+        import ctranslate2
+
+        return int(ctranslate2.get_cuda_device_count()) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def recommended_stt_model(has_gpu: bool | None = None) -> str:
+    """Modèle conseillé selon la présence d'un GPU."""
+    if has_gpu is None:
+        has_gpu = gpu_available()
+    return "large-v3-turbo" if has_gpu else "small"
+
+
+def resolve_stt_model(model_name: str | None, has_gpu: bool | None = None) -> str:
+    """Résout « auto » ; un modèle explicite reste prioritaire."""
+    name = str(model_name or "auto").strip().lower()
+    if name in ("", "auto"):
+        return recommended_stt_model(has_gpu)
+    return name
+
+
+def stt_model_choices(has_gpu: bool | None = None) -> list[dict[str, object]]:
+    """Choix proposés à l'interface, avec recommandation selon le matériel."""
+    if has_gpu is None:
+        has_gpu = gpu_available()
+    recommended = recommended_stt_model(has_gpu)
+    return [
+        {"value": name, "recommended": name == recommended}
+        for name in STT_MODEL_CHOICES
+    ]
+
+
+def stt_model_available(model_name: str, model_dir: Path | str | None = None) -> bool:
+    """Vérifie qu'un modèle est déjà présent localement (aucun téléchargement)."""
+    path = Path(model_dir) if model_dir else WHISPER_DIR / model_name
+    return (path / "model.bin").is_file() and (path / "config.json").is_file()
+
 
 @dataclass
 class STTResult:
@@ -27,6 +79,11 @@ class STTResult:
     model: str
     device: str
     duration_s: float = 0.0
+    language: str = FORCED_LANGUAGE
+    confidence: float = 1.0
+    uncertain: bool = False
+    avg_logprob: float | None = None
+    no_speech_prob: float | None = None
 
 
 class WhisperSTT:
@@ -36,10 +93,12 @@ class WhisperSTT:
         device: str = "auto",
         model_dir: Path | str | None = None,
         compute_type: str = "int8",
+        initial_prompt: str = PROJECT_VOCABULARY,
     ) -> None:
-        self.model_name = model_name
+        self.model_name = resolve_stt_model(model_name, gpu_available())
+        self.initial_prompt = initial_prompt
         self.device = device
-        self.model_dir = Path(model_dir) if model_dir else WHISPER_DIR / model_name
+        self.model_dir = Path(model_dir) if model_dir else WHISPER_DIR / self.model_name
         self.compute_type = compute_type
         self._model = None
         self._active_device: str | None = None
@@ -66,20 +125,21 @@ class WhisperSTT:
         with self._lock:
             if self._model is not None:
                 return
+            if not stt_model_available(self.model_name, self.model_dir):
+                raise RuntimeError(
+                    f"Modele Whisper indisponible localement : {self.model_name} "
+                    f"({self.model_dir}). Telechargement automatique refuse."
+                )
             from faster_whisper import WhisperModel
 
             last_error: Exception | None = None
             for device, compute_type in self._candidates():
                 try:
-                    kwargs = {}
-                    if self.model_dir.exists():
-                        kwargs["download_root"] = str(self.model_dir.parent)
                     model = WhisperModel(
-                        self.model_name,
+                        str(self.model_dir),
                         device=device,
                         compute_type=compute_type,
-                        local_files_only=False,
-                        **kwargs,
+                        local_files_only=True,
                     )
                     # Une mini-transcription force l'initialisation réelle du backend.
                     list(model.transcribe(np.zeros(1600, dtype=np.float32), language="fr")[0])
@@ -92,28 +152,64 @@ class WhisperSTT:
                     logger.warning("Whisper indisponible sur %s : %s", device, exc)
             raise RuntimeError(f"Impossible de charger faster-whisper : {last_error}")
 
-    def transcribe(self, audio_16k: np.ndarray, *, language: str = "fr") -> STTResult:
-        """Transcrit un signal mono float32 à 16 kHz."""
+    def transcribe(self, audio_16k: np.ndarray, *, language: str = FORCED_LANGUAGE) -> STTResult:
+        """Transcrit un signal mono float32 à 16 kHz, toujours en français."""
+        del language  # langue forcée en français
         self.load()
         audio = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
         duration = audio.size / 16000.0
         t0 = time.perf_counter()
+        parts: list[str] = []
+        logprobs: list[float] = []
+        no_speech: list[float] = []
         with self._lock:
             segments, _info = self._model.transcribe(
                 audio,
-                language=language,
-                beam_size=1,
+                language=FORCED_LANGUAGE,
+                beam_size=BEAM_SIZE,
+                initial_prompt=self.initial_prompt,
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 400},
                 condition_on_previous_text=False,
                 temperature=0.0,
             )
-            text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+            for seg in segments:
+                text_part = str(getattr(seg, "text", "") or "").strip()
+                if text_part:
+                    parts.append(text_part)
+                lp = getattr(seg, "avg_logprob", None)
+                if lp is not None:
+                    try:
+                        logprobs.append(float(lp))
+                    except (TypeError, ValueError):
+                        pass
+                ns = getattr(seg, "no_speech_prob", None)
+                if ns is not None:
+                    try:
+                        no_speech.append(float(ns))
+                    except (TypeError, ValueError):
+                        pass
+            text = " ".join(parts).strip()
         latency_ms = (time.perf_counter() - t0) * 1000.0
+        avg_logprob = sum(logprobs) / len(logprobs) if logprobs else None
+        max_no_speech = max(no_speech) if no_speech else None
+        confidence = 1.0 if avg_logprob is None else max(0.0, min(1.0, math.exp(avg_logprob)))
+        uncertain = bool(
+            text
+            and (
+                (avg_logprob is not None and avg_logprob < -0.85)
+                or (max_no_speech is not None and max_no_speech > 0.60)
+            )
+        )
         return STTResult(
             text=text,
             latency_ms=latency_ms,
             model=self.model_name,
             device=self.active_device,
             duration_s=duration,
+            language=FORCED_LANGUAGE,
+            confidence=confidence,
+            uncertain=uncertain,
+            avg_logprob=avg_logprob,
+            no_speech_prob=max_no_speech,
         )

@@ -322,7 +322,7 @@ def test_outils_inspection_deplacement_memoire_et_zoom(tmp_path):
     assert cam.position.pan == pytest.approx(15.0)
     # Bornage des montants.
     reg.execute("move_camera", {"direction": "left", "amount": 500})
-    assert cam.position.pan == pytest.approx(45.0)
+    assert cam.position.pan == pytest.approx(90.0)
     assert reg.execute("move_camera", {"direction": "diagonale"})["ok"] is False
 
     remembered = reg.execute(
