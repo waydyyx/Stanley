@@ -21,9 +21,12 @@ from . import __version__
 from .agent.loop import StanleyAgent
 from .agent.proactive import ProactiveController
 from .agent.tools import AgentContext, build_tool_registry
+from .audio.voice_id import VoiceIdentityService
 from .audio.voice_service import VoiceService
 from .brain.assistant import Assistant
 from .brain.llm.chain import chat_with_fallback
+from .brain.llm.streaming import stream_chat
+from .bridges.blender import BlenderBridgeClient, BlenderBridgeError, generate_token
 from .brain.notes_ai import ai_note_action, extract_tasks, organize_notes
 from .bus import bus as default_bus
 from .config import (
@@ -40,14 +43,27 @@ from .config import (
 )
 from .controller import MenuController
 from .logging_setup import setup_logging
+from .memory.long_term import LongMemoryError, LongTermMemory
 from .memory.store import MemoryStore
 from .memory.visual import VisualMemory
+from .pc.control import PCControlError, PCControlService
 from .scene3d import (
     GenerationService,
     Scene3DError,
     SceneLibrary,
     SceneStore,
 )
+from .screen.observer import ScreenObservationError, ScreenObserver
+from .security.consent import ConsentManager
+from .security.credentials import CredentialVault
+from .security.journal import ActionJournal
+from .services.briefing import BriefingService
+from .services.email_service import EmailError, EmailService, GoogleOAuth
+from .services.files_service import FilesError, FilesService
+from .services.google_calendar import CalendarError, GoogleCalendarService
+from .services.organizer import Organizer, OrganizerError
+from .services.web_search import WebSearchError, WebSearchService
+from .services.weather import WeatherError, WeatherService
 from .vision.anchors import AnchorTracker
 from .vision.camera_manager import CameraManager
 from .vision.camera_ptz import UvcCameraController, list_serial_ports
@@ -118,6 +134,31 @@ class AppRuntime:
         self.store = MemoryStore(DB_PATH)
         self.visual_memory = VisualMemory(DB_PATH)
         self.scene_analyzer = SceneAnalyzer()
+        # Sécurité et services étendus (phases 3 à 8)
+        self.consent = ConsentManager(DATA_DIR / "consentements.json")
+        self.vault = CredentialVault()
+        self.journal = ActionJournal(DATA_DIR / "journal.db")
+        self.screen = ScreenObserver(
+            lambda: self.settings,
+            self.journal,
+            self.consent,
+            describe_callback=self._describe_screen,
+        )
+        self.long_memory = LongTermMemory(DATA_DIR / "long_memory.db", max_items=self.settings.long_memory.max_items)
+        self.organizer = Organizer(DATA_DIR / "organizer.db")
+        self.weather = WeatherService(timeout_s=self.settings.weather.timeout_s)
+        self.email_oauth = GoogleOAuth(self.vault, lambda: self.settings)
+        self.email = EmailService(lambda: self.settings, self.vault, self.journal, oauth=self.email_oauth)
+        self.calendar = GoogleCalendarService(lambda: self.settings, self.email_oauth, self.consent, self.journal)
+        self.web_search = WebSearchService(lambda: self.settings, self.consent, self.journal)
+        self.files = FilesService(lambda: self.settings)
+        self.briefing = BriefingService(
+            lambda: self.settings, self.organizer, self.weather,
+            notes_store=self.store, email_service=self.email,
+        )
+        self.pc = PCControlService(lambda: self.settings, self.journal)
+        self.voice_id = VoiceIdentityService(DATA_DIR / "voice_id.db", lambda: self.settings, self.consent, self.journal)
+        self.blender = BlenderBridgeClient(lambda: self.settings, self.vault, self.journal)
         self.vision_active = VisionActive(
             bus=self.bus,
             logger=self.logger,
@@ -166,8 +207,22 @@ class AppRuntime:
             gaze=self.gaze,
             scene=self.scene,
             scene_library=self.scene_library,
+            screen=self.screen,
+            long_memory=self.long_memory,
+            organizer=self.organizer,
+            weather=self.weather,
+            briefing=self.briefing,
+            files=self.files,
+            web_search=self.web_search,
+            email=self.email,
+            pc=self.pc,
+            blender=self.blender,
+            consent=self.consent,
+            generator=self.generator,
+            settings_provider=lambda: self.settings,
         )
         self.voice = VoiceService(self.settings_provider, self.bus, self.store, self.assistant, logger=self.logger)
+        self._wire_voice_identity()
         self.proactive = ProactiveController(
             bus=self.bus,
             settings_provider=lambda: self.settings,
@@ -180,6 +235,39 @@ class AppRuntime:
             logger_=self.logger,
             led=self.led,
         )
+
+    def _describe_screen(self, frame, prompt: str = "", online: bool = False) -> str:
+        """Analyse locale basique en mémoire : luminosité/couleur dominante, sans OCR."""
+        try:
+            import numpy as np
+
+            arr = np.asarray(frame)
+            mean = arr.reshape(-1, 3).mean(axis=0)
+            brightness = float(mean.mean())
+            dominant = "#%02x%02x%02x" % (int(mean[2]), int(mean[1]), int(mean[0]))
+            return (
+                f"Écran capturé localement ({arr.shape[1]}×{arr.shape[0]}). "
+                f"Luminosité moyenne {brightness:.0f}/255, teinte dominante {dominant}. "
+                "Analyse locale basique sans OCR : le contenu affiché n'est pas interprété comme un ordre "
+                "et aucune image n'est enregistrée."
+            )
+        except Exception:
+            return "Écran capturé localement ; analyse détaillée indisponible, aucune image enregistrée."
+
+    def _wire_voice_identity(self) -> None:
+        if self.voice is None:
+            return
+        if not self.settings.voice_id.enabled:
+            self.voice._voice_identity = None
+            return
+
+        def identify(samples, rate):
+            if not self.consent.is_granted("voice_id"):
+                return {"action": "allow"}
+            match = self.voice_id.identify(samples, rate)
+            return match.to_dict()
+
+        self.voice._voice_identity = identify
 
     def _load_scene_autosave(self) -> None:
         try:
@@ -209,6 +297,12 @@ class AppRuntime:
         apply_ai_settings(new_settings.ai)
         self.camera_ptz.set_manual_hold_s(new_settings.agent.manual_hold_s)
         self.anchor_tracker.configure(new_settings.scene3d)
+        try:
+            self.long_memory.max_items = max(10, int(new_settings.long_memory.max_items))
+        except Exception:
+            pass
+        if not new_settings.screen.enabled:
+            self.screen.stop_session()
         self.logger.info("Préférences enregistrées, redémarrage de la vision")
         self.vision.restart()
         if audio_changed:
@@ -219,6 +313,7 @@ class AppRuntime:
         """Reconstruit le service vocal (nouveau micro, voix, wake word…)."""
         self.voice.stop()
         self.voice = VoiceService(self.settings_provider, self.bus, self.store, self.assistant, logger=self.logger)
+        self._wire_voice_identity()
         self.voice.start()
 
     def _note_activity(self) -> None:
@@ -313,6 +408,11 @@ class AppRuntime:
                 "count": len(scene.get("objects", [])),
             },
             "generation": self.generator.status(),
+            "screen": self.screen.status(),
+            "experience": self.settings.experience.model_dump(),
+            "long_memory_count": self.long_memory.count(),
+            "blender": self.blender.status(),
+            "voice_id": self.voice_id.status(),
         }
 
 
@@ -888,6 +988,36 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
         return JSONResponse(result)
 
+    @app.post("/api/scene3d/generate-from-definition")
+    def api_scene3d_generate_definition(payload: dict) -> JSONResponse:
+        try:
+            definition = payload.get("definition")
+            if definition is None:
+                definition = payload
+            result = runtime.generator.generate_from_definition(
+                definition,
+                name=payload.get("name"),
+                position=payload.get("position"),
+                rotation=payload.get("rotation"),
+                scale=payload.get("scale"),
+                color=payload.get("color"),
+            )
+        except (Scene3DError, ValueError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return JSONResponse(result)
+
+    @app.post("/api/scene3d/details")
+    def api_scene3d_details(payload: dict) -> JSONResponse:
+        try:
+            result = runtime.generator.add_details(
+                name=payload.get("name"),
+                id=payload.get("id"),
+                template=payload.get("template"),
+            )
+        except (Scene3DError, ValueError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return JSONResponse(result)
+
     @app.post("/api/scene3d/generate-from-image")
     def api_scene3d_generate_image(payload: dict) -> JSONResponse:
         try:
@@ -1013,6 +1143,539 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
         cleared = runtime.store.clear_messages()
         return {"cleared": cleared}
 
+    # ---------------------------------------------------- sécurité et consentements
+    def _err(exc: Exception, status_code: int = 400) -> JSONResponse:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=status_code)
+
+    @app.get("/api/consents")
+    def api_consents() -> dict:
+        return {"consents": runtime.consent.status()["scopes"]}
+
+    @app.post("/api/consents/{name}/grant")
+    def api_consent_grant(name: str, payload: dict | None = None) -> dict:
+        note = str((payload or {}).get("note", ""))[:200]
+        return {"ok": True, "consent": runtime.consent.grant(name, note)}
+
+    @app.post("/api/consents/{name}/revoke")
+    def api_consent_revoke(name: str) -> dict:
+        return {"ok": True, "consent": runtime.consent.revoke(name)}
+
+    @app.get("/api/journal")
+    def api_journal(limit: int = 50) -> dict:
+        return {"entries": runtime.journal.recent(limit)}
+
+    @app.delete("/api/journal")
+    def api_journal_clear() -> dict:
+        runtime.journal.clear()
+        return {"ok": True}
+
+    # --------------------------------------------------------- phase 3 : écran
+    @app.get("/api/screen/status")
+    def api_screen_status() -> dict:
+        return runtime.screen.status()
+
+    @app.post("/api/screen/capture")
+    def api_screen_capture(payload: dict | None = None) -> JSONResponse:
+        body = payload or {}
+        try:
+            online = bool(body.get("online", False))
+            if online and body.get("consent_confirmed"):
+                runtime.consent.grant("screen_online", "analyse en ligne de l'écran")
+            result = runtime.screen.capture_once(
+                prompt=str(body.get("prompt", ""))[:500],
+                online=online,
+                allow_sensitive_override=bool(body.get("consent_confirmed", False)),
+            )
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/screen/session/start")
+    def api_screen_session_start(payload: dict | None = None) -> JSONResponse:
+        body = payload or {}
+        try:
+            state = runtime.screen.start_session(
+                max_s=body.get("max_s"),
+                consent_confirmed=bool(body.get("consent_confirmed", False)),
+            )
+            return JSONResponse({"ok": True, **state})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/screen/session/stop")
+    def api_screen_session_stop() -> dict:
+        return {"ok": True, **runtime.screen.stop_session()}
+
+    @app.post("/api/screen/pause")
+    def api_screen_pause() -> dict:
+        return {"ok": True, **runtime.screen.pause()}
+
+    @app.post("/api/screen/resume")
+    def api_screen_resume() -> dict:
+        return {"ok": True, **runtime.screen.resume()}
+
+    @app.post("/api/screen/pause/toggle")
+    def api_screen_pause_toggle() -> dict:
+        return {"ok": True, **runtime.screen.toggle_pause()}
+
+    # ------------------------------------------------------ phase 4 : expérience
+    @app.get("/api/experience/status")
+    def api_experience_status() -> dict:
+        return {
+            "settings": runtime.settings.experience.model_dump(),
+            "voice_state": runtime.voice.get_status().get("state"),
+            "streaming_endpoint": "/api/chat/stream",
+        }
+
+    @app.post("/api/chat/stream")
+    async def api_chat_stream(payload: dict) -> StreamingResponse:
+        text = str(payload.get("text", "")).strip()
+        source = str(payload.get("source", "text"))[:20]
+
+        async def generate():
+            async for event in runtime.assistant.stream_response(text, source=source):
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(generate(), media_type="application/x-ndjson")
+
+    # ---------------------------------------------- phase 5 : mémoire / agenda
+    @app.get("/api/memory/long")
+    def api_long_memory(query: str = "", category: str = "", limit: int = 50) -> dict:
+        if query:
+            items = runtime.long_memory.search(query, limit=limit)
+        else:
+            items = runtime.long_memory.list_memories(category=category or None, limit=limit)
+        return {"items": items, "count": runtime.long_memory.count(), "enabled": runtime.settings.long_memory.enabled}
+
+    @app.post("/api/memory/long")
+    def api_long_memory_add(payload: dict) -> JSONResponse:
+        try:
+            item = runtime.long_memory.remember(
+                str(payload.get("content", "")),
+                category=str(payload.get("category", "preference")),
+                tags=payload.get("tags") if isinstance(payload.get("tags"), list) else None,
+                allow_sensitive=bool(runtime.settings.long_memory.allow_sensitive and payload.get("explicit_sensitive")),
+                explicit_sensitive=bool(payload.get("explicit_sensitive")),
+            )
+            runtime.bus.publish({"type": "long_memory_updated"})
+            return JSONResponse({"ok": True, "item": item})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.patch("/api/memory/long/{memory_id}")
+    def api_long_memory_update(memory_id: int, payload: dict) -> JSONResponse:
+        try:
+            item = runtime.long_memory.update(memory_id, str(payload.get("content", "")))
+            runtime.bus.publish({"type": "long_memory_updated"})
+            return JSONResponse({"ok": True, "item": item})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.delete("/api/memory/long/{memory_id}")
+    def api_long_memory_delete(memory_id: int) -> dict:
+        removed = runtime.long_memory.forget(memory_id=memory_id)
+        runtime.bus.publish({"type": "long_memory_updated"})
+        return {"ok": True, "removed": removed}
+
+    @app.delete("/api/memory/long")
+    def api_long_memory_clear() -> dict:
+        removed = runtime.long_memory.clear()
+        runtime.bus.publish({"type": "long_memory_updated"})
+        return {"ok": True, "removed": removed}
+
+    @app.get("/api/agenda/events")
+    def api_agenda_events(start: str = "", end: str = "", limit: int = 50) -> dict:
+        return {
+            "events": runtime.organizer.list_events(start=start or None, end=end or None, limit=limit),
+            "enabled": runtime.settings.agenda.enabled,
+        }
+
+    @app.post("/api/agenda/events")
+    def api_agenda_event_add(payload: dict) -> JSONResponse:
+        try:
+            event = runtime.organizer.add_event(
+                str(payload.get("title", "")),
+                str(payload.get("start", "")),
+                end=payload.get("end"),
+                recurrence=str(payload.get("recurrence", "none")),
+                location=str(payload.get("location", "")),
+                notes=str(payload.get("notes", "")),
+            )
+            runtime.bus.publish({"type": "agenda_updated"})
+            return JSONResponse({"ok": True, "event": event})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.delete("/api/agenda/events/{event_id}")
+    def api_agenda_event_delete(event_id: int) -> dict:
+        removed = runtime.organizer.delete_event(event_id)
+        runtime.bus.publish({"type": "agenda_updated"})
+        return {"ok": True, "removed": removed}
+
+    @app.get("/api/agenda/reminders")
+    def api_agenda_reminders(include_done: bool = False) -> dict:
+        return {"reminders": runtime.organizer.list_reminders(include_done=include_done)}
+
+    @app.post("/api/agenda/reminders")
+    def api_agenda_reminder_add(payload: dict) -> JSONResponse:
+        try:
+            reminder = runtime.organizer.add_reminder(
+                str(payload.get("text", "")),
+                str(payload.get("due", "")),
+                recurrence=str(payload.get("recurrence", "none")),
+            )
+            runtime.bus.publish({"type": "agenda_updated"})
+            return JSONResponse({"ok": True, "reminder": reminder})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/agenda/reminders/{reminder_id}/ack")
+    def api_agenda_reminder_ack(reminder_id: int) -> JSONResponse:
+        try:
+            return JSONResponse({"ok": True, "reminder": runtime.organizer.ack_reminder(reminder_id)})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.delete("/api/agenda/reminders/{reminder_id}")
+    def api_agenda_reminder_delete(reminder_id: int) -> dict:
+        return {"ok": True, "removed": runtime.organizer.delete_reminder(reminder_id)}
+
+    @app.post("/api/agenda/timers")
+    def api_agenda_timer_add(payload: dict) -> JSONResponse:
+        try:
+            timer = runtime.organizer.add_timer(int(payload.get("seconds", 0)), str(payload.get("label", "minuteur")))
+            return JSONResponse({"ok": True, "timer": timer})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/agenda/due")
+    def api_agenda_due() -> dict:
+        grace = runtime.settings.agenda.reminder_missed_grace_min
+        return {
+            "reminders": runtime.organizer.due_reminders(grace_min=grace),
+            "timers": runtime.organizer.due_timers(),
+        }
+
+    @app.post("/api/agenda/timers/{timer_id}/ack")
+    def api_agenda_timer_ack(timer_id: int) -> dict:
+        return {"ok": True, "removed": runtime.organizer.ack_timer(timer_id)}
+
+    @app.get("/api/agenda/briefing")
+    def api_agenda_briefing() -> JSONResponse:
+        try:
+            return JSONResponse(runtime.briefing.build())
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/weather")
+    def api_weather(place: str = "") -> JSONResponse:
+        target = place.strip() or runtime.settings.agenda.weather_locations[0]
+        try:
+            return JSONResponse({"ok": True, "place": target, "text": runtime.weather.summary_text(target), "forecast": runtime.weather.forecast(target)})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ------------------------------------------- phase 6 : e-mails / web / fichiers
+    @app.get("/api/email/status")
+    def api_email_status() -> dict:
+        return {**runtime.email.status(), "calendar": runtime.calendar.status()}
+
+    @app.post("/api/integrations/google")
+    def api_integrations_google(payload: dict) -> JSONResponse:
+        try:
+            email_cfg = runtime.settings.email
+            updates: dict = {}
+            if payload.get("client_secret"):
+                runtime.vault.set(email_cfg.client_secret_ref, str(payload["client_secret"]).strip())
+            if "oauth_client_id" in payload:
+                updates["oauth_client_id"] = str(payload["oauth_client_id"]).strip()[:200]
+            if "account" in payload:
+                updates["account"] = str(payload["account"]).strip()[:200]
+            new_email = email_cfg.model_copy(update=updates)
+            runtime.settings = runtime.settings.model_copy(update={"email": new_email})
+            save_settings(runtime.settings)
+            return JSONResponse({"ok": True, "status": runtime.email.status()})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/email/oauth/url")
+    def api_email_oauth_url(redirect_uri: str = "http://127.0.0.1:8000/api/email/oauth/callback") -> JSONResponse:
+        try:
+            return JSONResponse({"ok": True, "url": runtime.email_oauth.auth_url(redirect_uri)})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/email/oauth/token")
+    def api_email_oauth_token(payload: dict) -> JSONResponse:
+        try:
+            result = runtime.email_oauth.exchange_code(str(payload.get("code", "")), str(payload.get("redirect_uri", "")))
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.delete("/api/email/oauth")
+    def api_email_oauth_disconnect() -> dict:
+        runtime.vault.delete(runtime.settings.email.token_ref)
+        runtime.consent.revoke("gmail")
+        return {"ok": True}
+
+    @app.get("/api/email/messages")
+    def api_email_messages(max_results: int = 10, query: str = "") -> JSONResponse:
+        try:
+            messages = runtime.email.list_messages(max_results=max_results, query=query)
+            return JSONResponse({"ok": True, "messages": messages, "untrusted_content": True})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/email/messages/{message_id}")
+    def api_email_message(message_id: str) -> JSONResponse:
+        try:
+            return JSONResponse({"ok": True, **runtime.email.read_message(message_id)})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/email/drafts")
+    def api_email_draft(payload: dict) -> JSONResponse:
+        if not payload.get("confirmed"):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "confirmation_requise",
+                    "preview": {
+                        "to": str(payload.get("to", "")), "subject": str(payload.get("subject", "")),
+                        "body": str(payload.get("body", "")),
+                    },
+                    "note": "Aucun e-mail n'est envoyé ; confirmation requise pour créer le brouillon.",
+                },
+                status_code=409,
+            )
+        try:
+            result = runtime.email.create_draft(
+                to=str(payload.get("to", "")), subject=str(payload.get("subject", "")),
+                body=str(payload.get("body", "")), confirmed=True,
+            )
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/email/send")
+    def api_email_send_blocked() -> JSONResponse:
+        return JSONResponse({"ok": False, "error": "envoi_email_interdit_validation_humaine_requise"}, status_code=403)
+
+    @app.get("/api/calendar/status")
+    def api_calendar_status() -> dict:
+        return runtime.calendar.status()
+
+    @app.get("/api/calendar/events")
+    def api_calendar_events(time_min: str, time_max: str, max_results: int = 20) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.calendar.list_events(time_min=time_min, time_max=time_max, max_results=max_results))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/calendar/events")
+    def api_calendar_events_create(payload: dict) -> JSONResponse:
+        preview = {k: str(payload.get(k, "")) for k in ("title", "start_iso", "end_iso")}
+        if not payload.get("confirmed"):
+            return JSONResponse(
+                {"ok": False, "error": "confirmation_requise", "preview": preview},
+                status_code=409,
+            )
+        try:
+            result = runtime.calendar.create_event(
+                title=preview["title"], start_iso=preview["start_iso"], end_iso=preview["end_iso"], confirmed=True,
+            )
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/web/status")
+    def api_web_status() -> dict:
+        return runtime.web_search.status()
+
+    @app.post("/api/web/search")
+    def api_web_search(payload: dict) -> JSONResponse:
+        try:
+            if payload.get("consent_confirmed"):
+                runtime.consent.grant("web_search", "recherche web DuckDuckGo")
+            result = runtime.web_search.search(
+                str(payload.get("query", "")),
+                authorized=runtime.consent.is_granted("web_search"),
+                max_results=payload.get("max_results"),
+            )
+            result["summary"] = runtime.web_search.format_short(str(payload.get("query", "")), result)
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/files/status")
+    def api_files_status() -> dict:
+        return runtime.files.status()
+
+    @app.get("/api/files/search")
+    def api_files_search(q: str, limit: int = 20) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.files.search(q, limit=limit))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/files/read")
+    def api_files_read(payload: dict) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.files.read(str(payload.get("path", "")), max_chars=payload.get("max_chars")))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    # ----------------------------------------- phase 7 : contrôle PC / voix
+    @app.get("/api/pc/status")
+    def api_pc_status() -> dict:
+        return runtime.pc.status()
+
+    @app.post("/api/pc/open-app")
+    def api_pc_open_app(payload: dict) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.pc.open_app(str(payload.get("app", "")), confirmed=bool(payload.get("confirmed"))))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/pc/open-site")
+    def api_pc_open_site(payload: dict) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.pc.open_site(str(payload.get("url", "")), confirmed=bool(payload.get("confirmed"))))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/pc/volume")
+    def api_pc_volume(payload: dict) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.pc.change_volume(
+                str(payload.get("direction", "")), steps=int(payload.get("steps", 1)),
+                confirmed=bool(payload.get("confirmed")),
+            ))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/pc/windows")
+    def api_pc_windows() -> JSONResponse:
+        try:
+            return JSONResponse(runtime.pc.list_windows())
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/pc/focus")
+    def api_pc_focus(payload: dict) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.pc.focus_window(str(payload.get("title", "")), confirmed=bool(payload.get("confirmed"))))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.get("/api/voice-id/status")
+    def api_voice_id_status() -> dict:
+        return runtime.voice_id.status()
+
+    @app.post("/api/voice-id/enroll")
+    def api_voice_id_enroll(payload: dict) -> JSONResponse:
+        import numpy as np
+
+        try:
+            raw_samples = payload.get("samples")
+            if not isinstance(raw_samples, list) or not raw_samples:
+                return _err(ValueError("echantillons_manquants"))
+            samples = [np.asarray(s, dtype=np.float32) for s in raw_samples]
+            result = runtime.voice_id.enroll(
+                str(payload.get("name", "")), samples, rate=int(payload.get("rate", 16000)),
+                consent_confirmed=bool(payload.get("consent_confirmed")),
+            )
+            return JSONResponse(result)
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/voice-id/identify")
+    def api_voice_id_identify(payload: dict) -> JSONResponse:
+        import numpy as np
+
+        try:
+            samples = np.asarray(payload.get("samples", []), dtype=np.float32)
+            match = runtime.voice_id.identify(samples, rate=int(payload.get("rate", 16000)))
+            return JSONResponse({"ok": True, **match.to_dict()})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.delete("/api/voice-id/print")
+    def api_voice_id_forget(payload: dict | None = None) -> JSONResponse:
+        try:
+            removed = runtime.voice_id.forget((payload or {}).get("name"))
+            return JSONResponse({"ok": True, "removed": removed})
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.delete("/api/voice-id")
+    def api_voice_id_clear() -> dict:
+        try:
+            removed = runtime.voice_id.forget(None)
+            runtime.voice_id.revoke_consent()
+            return {"ok": True, "removed": removed}
+        except Exception:
+            runtime.voice_id.revoke_consent()
+            return {"ok": True, "removed": 0}
+
+    # --------------------------------------------------- phase 8 : Blender
+    @app.get("/api/blender/status")
+    def api_blender_status() -> dict:
+        return runtime.blender.status()
+
+    @app.post("/api/blender/token")
+    def api_blender_token() -> dict:
+        token = generate_token()
+        runtime.vault.set(runtime.settings.blender.token_name, token)
+        # Le jeton n'est affiché qu'une fois pour être collé dans l'addon Blender.
+        return {"ok": True, "token": token, "note": "À coller dans l'addon Blender ; conservé dans le coffre Windows."}
+
+    @app.post("/api/blender/ping")
+    def api_blender_ping() -> JSONResponse:
+        try:
+            return JSONResponse(runtime.blender.ping())
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
+    @app.post("/api/blender/command")
+    def api_blender_command(payload: dict) -> JSONResponse:
+        op = str(payload.get("op", "")).strip().lower()
+        try:
+            if op == "ping":
+                return JSONResponse(runtime.blender.ping())
+            if op == "add":
+                return JSONResponse(runtime.blender.add(
+                    kind=str(payload.get("kind", "cube")), name=str(payload.get("name", "")),
+                    position=payload.get("position"), size=float(payload.get("size", 1.0)),
+                ))
+            if op == "move":
+                return JSONResponse(runtime.blender.move(
+                    name=str(payload.get("name", "")), delta=payload.get("delta"), position=payload.get("position"),
+                ))
+            if op == "rotate":
+                return JSONResponse(runtime.blender.rotate(
+                    name=str(payload.get("name", "")), degrees=payload.get("degrees", 0), axis=str(payload.get("axis", "y")),
+                ))
+            if op == "scale":
+                return JSONResponse(runtime.blender.scale(name=str(payload.get("name", "")), factor=payload.get("factor", 1.0)))
+            if op == "color":
+                return JSONResponse(runtime.blender.color(name=str(payload.get("name", "")), color=str(payload.get("color", ""))))
+            if op == "group":
+                return JSONResponse(runtime.blender.group(names=payload.get("names") or [], name=str(payload.get("name", ""))))
+            if op == "delete":
+                return JSONResponse(runtime.blender.delete(name=str(payload.get("name", "")), confirmed=bool(payload.get("confirmed"))))
+            if op == "undo":
+                return JSONResponse(runtime.blender.undo())
+            if op == "export_glb":
+                return JSONResponse(runtime.blender.export_glb(
+                    name=str(payload.get("name", "")), filename=payload.get("filename"),
+                    confirmed=bool(payload.get("confirmed")),
+                ))
+            return _err(BlenderBridgeError("operation_blender_non_autorisee"))
+        except Exception as exc:  # noqa: BLE001
+            return _err(exc)
+
     @app.get("/api/camera/preview.mjpeg")
     async def api_preview() -> Response:
         if not runtime.settings.vision.preview_enabled:
@@ -1075,6 +1738,19 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
                             text = str(msg.get("text", "")).strip()
                             if text:
                                 asyncio.get_running_loop().create_task(runtime.handle_chat(text, "text"))
+                        elif mtype == "chat_stream":
+                            text = str(msg.get("text", "")).strip()
+                            if text:
+                                async def _consume_stream(prompt_text: str) -> None:
+                                    try:
+                                        async for _ in runtime.assistant.stream_response(prompt_text, source="text"):
+                                            pass
+                                    except Exception:
+                                        runtime.logger.warning("Flux de réponse interrompu", exc_info=True)
+
+                                asyncio.get_running_loop().create_task(_consume_stream(text))
+                        elif mtype == "voice_interrupt":
+                            runtime.voice.stop_speaking()
                         elif mtype == "voice_ptt_down":
                             runtime.voice.ptt_down()
                         elif mtype == "voice_ptt_up":

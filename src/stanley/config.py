@@ -191,6 +191,131 @@ class Scene3DSettings(BaseModel):
     anchor_lost_after_s: float = 0.6
 
 
+class ScreenSettings(BaseModel):
+    """Observation de l'écran : désactivée par défaut, jamais stockée sur disque."""
+
+    enabled: bool = False
+    session_max_s: int = Field(default=60, ge=5, le=600)
+    interval_s: float = Field(default=2.0, ge=0.5, le=30.0)
+    allow_online: bool = False
+    exclusions: list[str] = Field(
+        default_factory=lambda: [
+            "keepass", "bitwarden", "1password", "dashlane", "lastpass", "kdbx",
+            "banque", "bank", "boursorama", "fortuneo", "credit agricole", "societe generale",
+            "whatsapp", "telegram", "signal", "messenger", "discord", "slack", "teams",
+            "navigation privee", "navigation privée", "incognito", "inprivate",
+            "private browsing", "firefox private", "chrome incognito", "edge inprivate",
+        ]
+    )
+
+
+class ExperienceSettings(BaseModel):
+    """Expérience conversationnelle JARVIS (états, interruption, suivi)."""
+
+    streaming_enabled: bool = True
+    followup_window_s: float = Field(default=8.0, ge=0.0, le=60.0)
+    barge_in_enabled: bool = True
+    voice_progressive: bool = True
+
+
+class LongMemorySettings(BaseModel):
+    enabled: bool = False
+    max_items: int = Field(default=300, ge=10, le=5000)
+    allow_sensitive: bool = False
+
+
+class AgendaSettings(BaseModel):
+    """Agenda, rappels, minuteurs et briefing matin (données perso off par défaut)."""
+
+    enabled: bool = False
+    morning_briefing_enabled: bool = False
+    morning_time: str = "07:30"
+    weather_locations: list[str] = Field(
+        default_factory=lambda: ["Paris 5e Jussieu", "Paris Châtelet", "Saint-Thibault-des-Vignes"]
+    )
+    briefing_weather: bool = True
+    briefing_agenda: bool = True
+    briefing_tasks: bool = True
+    briefing_emails: bool = True
+    reminder_missed_grace_min: int = Field(default=120, ge=5, le=1440)
+
+
+class WeatherSettings(BaseModel):
+    """Météo publique Open-Meteo (aucune clé, lieux par défaut demandés)."""
+
+    enabled: bool = True
+    provider: str = "open-meteo"
+    timeout_s: float = Field(default=8.0, ge=1.0, le=30.0)
+
+
+class EmailSettings(BaseModel):
+    enabled: bool = False
+    provider: str = "gmail"
+    account: str = ""
+    oauth_client_id: str = ""
+    client_secret_ref: str = "stanley_google_client_secret"
+    token_ref: str = "stanley_google_oauth"
+    drafts_only: bool = True
+    max_results: int = Field(default=10, ge=1, le=50)
+
+
+class WebSearchSettings(BaseModel):
+    enabled: bool = False
+    provider: str = "duckduckgo"
+    max_results: int = Field(default=5, ge=1, le=10)
+    timeout_s: float = Field(default=10.0, ge=1.0, le=30.0)
+
+
+class FilesSettings(BaseModel):
+    enabled: bool = False
+    allowed_folders: list[str] = Field(default_factory=list)
+    max_file_mb: float = Field(default=20.0, ge=0.1, le=200.0)
+    max_excerpt_chars: int = Field(default=8000, ge=200, le=100000)
+
+
+class PCSettings(BaseModel):
+    enabled: bool = False
+    allowed_apps: dict[str, str] = Field(
+        default_factory=lambda: {
+            "bloc-notes": "notepad.exe",
+            "calculatrice": "calc.exe",
+            "navigateur": "msedge.exe",
+            "explorateur": "explorer.exe",
+            "paint": "mspaint.exe",
+        }
+    )
+    allowed_sites: list[str] = Field(
+        default_factory=lambda: [
+            "https://www.google.com",
+            "https://duckduckgo.com",
+            "https://www.wikipedia.org",
+        ]
+    )
+    volume_step: int = Field(default=10, ge=2, le=50)
+    require_confirmation: bool = True
+
+
+class VoiceIDSettings(BaseModel):
+    """Reconnaissance vocale locale de confort (jamais une sécurité)."""
+
+    enabled: bool = False
+    match_threshold: float = Field(default=0.82, ge=0.50, le=0.99)
+    enroll_samples: int = Field(default=3, ge=2, le=10)
+    guest_mode: bool = True
+    max_seconds_per_sample: float = Field(default=5.0, ge=1.0, le=15.0)
+
+
+class BlenderSettings(BaseModel):
+    """Pont Blender local authentifié (LAB reste l'éditeur principal)."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = Field(default=8766, ge=1024, le=65535)
+    token_name: str = "stanley_blender_bridge"
+    timeout_s: float = Field(default=5.0, ge=1.0, le=30.0)
+    export_subdir: str = "exports"
+
+
 class Settings(BaseModel):
     # Version des préférences pour les migrations ponctuelles (B4 notamment).
     prefs_version: int = 1
@@ -202,6 +327,17 @@ class Settings(BaseModel):
     faces: FaceSettings = Field(default_factory=FaceSettings)
     appearance: AppearanceSettings = Field(default_factory=AppearanceSettings)
     scene3d: Scene3DSettings = Field(default_factory=Scene3DSettings)
+    screen: ScreenSettings = Field(default_factory=ScreenSettings)
+    experience: ExperienceSettings = Field(default_factory=ExperienceSettings)
+    long_memory: LongMemorySettings = Field(default_factory=LongMemorySettings)
+    agenda: AgendaSettings = Field(default_factory=AgendaSettings)
+    weather: WeatherSettings = Field(default_factory=WeatherSettings)
+    email: EmailSettings = Field(default_factory=EmailSettings)
+    web_search: WebSearchSettings = Field(default_factory=WebSearchSettings)
+    files: FilesSettings = Field(default_factory=FilesSettings)
+    pc: PCSettings = Field(default_factory=PCSettings)
+    voice_id: VoiceIDSettings = Field(default_factory=VoiceIDSettings)
+    blender: BlenderSettings = Field(default_factory=BlenderSettings)
 
 
 _lock = threading.Lock()
