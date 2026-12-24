@@ -1,0 +1,1271 @@
+"""Moteur de scène 3D partagé par LAB, AR CAM et AR SCREEN.
+
+Source de vérité unique côté Python : les outils de l'agent, l'API REST et
+l'interface Three.js manipulent tous le même document. Les transformations
+sont mathématiquement explicites :
+
+- unités : mètres (échelle arbitraire de travail) ;
+- axes monde : +X = droite, +Y = haut, +Z = vers l'avant/la caméra ;
+- rotations : angles d'Euler en degrés autour de X, Y puis Z (ordre Three.js) ;
+- échelle : multiplicateurs appliqués aux dimensions de base ``size``.
+
+Aucune image n'est stockée ici : uniquement des données de scène JSON.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import threading
+import time
+import unicodedata
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+PRIMITIVES = ("box", "sphere", "cylinder", "cone", "plane", "torus")
+MODES = ("lab", "ar_cam", "ar_screen")
+MAX_OBJECTS = 500
+MAX_HISTORY = 60
+COLOR_NAMES = {
+    "rouge": "#ff3b30",
+    "vert": "#34c759",
+    "bleu": "#0a84ff",
+    "jaune": "#ffd60a",
+    "orange": "#ff9f0a",
+    "violet": "#af52de",
+    "rose": "#ff69b4",
+    "blanc": "#f5f5f7",
+    "noir": "#111318",
+    "gris": "#8e8e93",
+    "marron": "#8b5a2b",
+    "cyan": "#3fe3ff",
+    "turquoise": "#40e0d0",
+    "or": "#d4af37",
+    "argent": "#c0c0c0",
+}
+
+
+class Scene3DError(RuntimeError):
+    """Erreur métier validée, renvoyée telle quelle à l'agent ou à l'API."""
+
+
+def _norm(value: Any) -> str:
+    raw = unicodedata.normalize("NFKD", str(value or "").lower())
+    raw = "".join(ch for ch in raw if not unicodedata.combining(ch))
+    raw = re.sub(r"[^a-z0-9]+", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _finite(value: Any, label: str) -> float:
+    try:
+        out = float(value)
+    except Exception as exc:  # noqa: BLE001
+        raise Scene3DError(f"{label}_invalide") from exc
+    if not math.isfinite(out):
+        raise Scene3DError(f"{label}_non_fini")
+    return out
+
+
+def _vec3(value: Any, label: str = "vecteur", default: list[float] | None = None) -> list[float]:
+    if value is None:
+        if default is None:
+            raise Scene3DError(f"{label}_manquant")
+        return list(default)
+    if isinstance(value, dict):
+        raw = [value.get("x", 0.0), value.get("y", 0.0), value.get("z", 0.0)]
+    elif isinstance(value, (list, tuple)) and len(value) == 3:
+        raw = list(value)
+    else:
+        raise Scene3DError(f"{label}_doit_avoir_3_composantes")
+    out = [_finite(v, label) for v in raw]
+    return out
+
+
+def _color(value: Any, default: str = "#3fe3ff") -> str:
+    if value is None:
+        return default
+    raw = _norm(value)
+    if not raw:
+        return default
+    if raw in COLOR_NAMES:
+        return COLOR_NAMES[raw]
+    text = str(value).strip()
+    if text.startswith("#") and len(text) in (4, 7):
+        try:
+            if len(text) == 4:
+                text = "#" + "".join(ch * 2 for ch in text[1:])
+            int(text[1:], 16)
+            return text.lower()
+        except ValueError as exc:
+            raise Scene3DError("couleur_invalide") from exc
+    raise Scene3DError("couleur_invalide")
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class SceneStore:
+    """Document 3D actif + historique undo/redo + validation des opérations."""
+
+    def __init__(self, *, event_cb: Callable[[dict], None] | None = None) -> None:
+        self._lock = threading.RLock()
+        self._event_cb = event_cb
+        self._objects: list[dict[str, Any]] = []
+        self._selected_id: int | None = None
+        self._next_id = 1
+        self._undo: list[dict[str, Any]] = []
+        self._redo: list[dict[str, Any]] = []
+        self._scene_name = "scene"
+        self._mode = "lab"
+        self._revision = 0
+        self._last_operation: str | None = None
+
+    # ------------------------------------------------------------- événements
+    def set_event_cb(self, callback: Callable[[dict], None] | None) -> None:
+        with self._lock:
+            self._event_cb = callback
+
+    def _emit(self) -> None:
+        callback = self._event_cb
+        if callback is None:
+            return
+        try:
+            callback({"type": "scene3d_updated", **self.state()})
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------- état / docs
+    def state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "scene": self._scene_name,
+                "mode": self._mode,
+                "selected_id": self._selected_id,
+                "objects": copy.deepcopy(self._objects),
+                "revision": self._revision,
+                "can_undo": bool(self._undo),
+                "can_redo": bool(self._redo),
+                "history": len(self._undo),
+                "last_operation": self._last_operation,
+                "updated_at": _now_iso(),
+            }
+
+    def export_document(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "format": "stanley-scene3d",
+                "version": 1,
+                "scene": self._scene_name,
+                "mode": self._mode,
+                "selected_id": self._selected_id,
+                "next_id": self._next_id,
+                "objects": copy.deepcopy(self._objects),
+            }
+
+    def load_document(self, doc: dict[str, Any], *, scene_name: str | None = None) -> dict[str, Any]:
+        if not isinstance(doc, dict):
+            raise Scene3DError("document_invalide")
+        objects = doc.get("objects")
+        if not isinstance(objects, list):
+            raise Scene3DError("document_sans_objets")
+        normalized: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        max_id = 0
+        for item in objects[:MAX_OBJECTS]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                kind = str(item.get("kind", "box"))
+                if kind not in PRIMITIVES and kind != "imported":
+                    continue
+                oid = int(item.get("id", 0) or 0)
+                if oid <= 0 or oid in seen_ids:
+                    oid = max(seen_ids, default=0) + 1
+                seen_ids.add(oid)
+                max_id = max(max_id, oid)
+                normalized.append(self._normalize_loaded_object(item, oid))
+            except Exception:
+                continue
+        with self._lock:
+            self._push_undo_locked()
+            self._objects = normalized
+            self._next_id = max(int(doc.get("next_id", 1) or 1), max_id + 1)
+            self._selected_id = doc.get("selected_id") if isinstance(doc.get("selected_id"), int) else None
+            if self._selected_id is not None and not any(o["id"] == self._selected_id for o in self._objects):
+                self._selected_id = None
+            if scene_name:
+                self._scene_name = scene_name
+            elif isinstance(doc.get("scene"), str) and doc["scene"].strip():
+                self._scene_name = doc["scene"].strip()
+            if doc.get("mode") in MODES:
+                self._mode = doc["mode"]
+            self._redo.clear()
+            self._revision += 1
+            self._last_operation = "load_scene"
+            self._emit()
+            return self.state()
+
+    def _normalize_loaded_object(self, item: dict[str, Any], oid: int) -> dict[str, Any]:
+        kind = str(item.get("kind", "box"))
+        size = _vec3(item.get("size"), "taille", [1.0, 1.0, 1.0])
+        scale = _vec3(item.get("scale"), "echelle", [1.0, 1.0, 1.0])
+        if any(v <= 0 for v in scale):
+            raise Scene3DError("echelle_positive_requise")
+        mat_in = item.get("material") if isinstance(item.get("material"), dict) else {}
+        material = {
+            "color": _color(mat_in.get("color", item.get("color")), "#3fe3ff"),
+            "metalness": max(0.0, min(1.0, _finite(mat_in.get("metalness", 0.1), "metalness"))),
+            "roughness": max(0.0, min(1.0, _finite(mat_in.get("roughness", 0.55), "roughness"))),
+            "opacity": max(0.05, min(1.0, _finite(mat_in.get("opacity", 1.0), "opacity"))),
+            "emissive": _color(mat_in.get("emissive"), "#000000"),
+            "emissive_intensity": max(0.0, min(5.0, _finite(mat_in.get("emissive_intensity", 0.0), "emissive_intensity"))),
+        }
+        return {
+            "id": oid,
+            "name": str(item.get("name") or f"{kind}_{oid}").strip()[:80],
+            "kind": kind,
+            "parent_id": item.get("parent_id") if isinstance(item.get("parent_id"), int) else None,
+            "position": _vec3(item.get("position"), "position", [0.0, 0.0, 0.0]),
+            "rotation": _vec3(item.get("rotation"), "rotation", [0.0, 0.0, 0.0]),
+            "scale": scale,
+            "size": size,
+            "material": material,
+            "model_url": item.get("model_url") if isinstance(item.get("model_url"), str) else None,
+            "template": item.get("template") if isinstance(item.get("template"), str) else None,
+            "note": str(item.get("note", ""))[:240],
+            "created_at": str(item.get("created_at") or _now_iso()),
+            "updated_at": _now_iso(),
+        }
+
+    def reset(self, *, scene_name: str = "scene") -> dict[str, Any]:
+        with self._lock:
+            self._push_undo_locked()
+            self._objects = []
+            self._selected_id = None
+            self._scene_name = scene_name
+            self._redo.clear()
+            self._revision += 1
+            self._last_operation = "new_scene"
+            self._emit()
+            return self.state()
+
+    # ------------------------------------------------------------ historique
+    def _snapshot_locked(self) -> dict[str, Any]:
+        return {
+            "objects": copy.deepcopy(self._objects),
+            "selected_id": self._selected_id,
+            "next_id": self._next_id,
+        }
+
+    def _push_undo_locked(self) -> None:
+        self._undo.append(self._snapshot_locked())
+        if len(self._undo) > MAX_HISTORY:
+            del self._undo[0]
+        self._redo.clear()
+
+    def _commit(self, operation: str) -> None:
+        with self._lock:
+            self._revision += 1
+            self._last_operation = operation
+        self._emit()
+
+    def undo(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._undo:
+                raise Scene3DError("aucune_action_a_annuler")
+            self._redo.append(self._snapshot_locked())
+            snap = self._undo.pop()
+            self._objects = snap["objects"]
+            self._selected_id = snap["selected_id"]
+            self._next_id = snap["next_id"]
+            self._revision += 1
+            self._last_operation = "undo"
+            # On ne republie pas de snapshot historique : l'état restauré est la référence.
+            state = self.state()
+        self._emit()
+        return state
+
+    def redo(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._redo:
+                raise Scene3DError("aucune_action_a_retablir")
+            self._undo.append(self._snapshot_locked())
+            snap = self._redo.pop()
+            self._objects = snap["objects"]
+            self._selected_id = snap["selected_id"]
+            self._next_id = snap["next_id"]
+            self._revision += 1
+            self._last_operation = "redo"
+            state = self.state()
+        self._emit()
+        return state
+
+    # ------------------------------------------------------------- recherche
+    def _find_one_locked(self, ref: Any, *, required: bool = True) -> dict[str, Any] | None:
+        if ref is None or (isinstance(ref, str) and not ref.strip()):
+            if self._selected_id is not None:
+                for obj in self._objects:
+                    if obj["id"] == self._selected_id:
+                        return obj
+            if required:
+                raise Scene3DError("aucun_objet_selectionne")
+            return None
+        if isinstance(ref, (int, float)) and not isinstance(ref, bool):
+            oid = int(ref)
+            for obj in self._objects:
+                if obj["id"] == oid:
+                    return obj
+            if required:
+                raise Scene3DError(f"objet_introuvable:{oid}")
+            return None
+        query = _norm(ref)
+        if not query:
+            if required:
+                raise Scene3DError("reference_objet_vide")
+            return None
+        exact = [o for o in self._objects if _norm(o["name"]) == query]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            ids = [o["id"] for o in exact]
+            raise Scene3DError(f"objet_ambigu:{ids}")
+        partial = [o for o in self._objects if query in _norm(o["name"]) or _norm(o["name"]) in query]
+        if len(partial) == 1:
+            return partial[0]
+        if len(partial) > 1:
+            cands = [{"id": o["id"], "name": o["name"]} for o in partial[:8]]
+            raise Scene3DError(f"objet_ambigu:{json.dumps(cands, ensure_ascii=False)}")
+        if required:
+            raise Scene3DError(f"objet_introuvable:{ref}")
+        return None
+
+    def _resolve_targets_locked(self, refs: Any, *, require_selected: bool = True) -> list[dict[str, Any]]:
+        if refs is None:
+            if self._selected_id is None:
+                if require_selected:
+                    raise Scene3DError("aucun_objet_selectionne")
+                return []
+            obj = self._find_one_locked(None)
+            return [obj] if obj else []
+        if isinstance(refs, (int, float)) or isinstance(refs, str):
+            refs = [refs]
+        if not isinstance(refs, (list, tuple)) or not refs:
+            raise Scene3DError("aucune_cible")
+        found: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for ref in refs:
+            obj = self._find_one_locked(ref)
+            if obj is not None and obj["id"] not in seen:
+                seen.add(obj["id"])
+                found.append(obj)
+        if not found:
+            raise Scene3DError("aucune_cible_trouvee")
+        return found
+
+    @staticmethod
+    def _target_refs(name: Any, oid: Any, refs: Any) -> Any:
+        if refs is not None:
+            return refs
+        if oid is not None:
+            return oid
+        return name
+
+    def _new_object_locked(self, spec: dict[str, Any]) -> dict[str, Any]:
+        if len(self._objects) >= MAX_OBJECTS:
+            raise Scene3DError("limite_objets_atteinte")
+        oid = self._next_id
+        self._next_id += 1
+        obj = {
+            "id": oid,
+            "name": str(spec.get("name") or f"{spec.get('kind', 'objet')}_{oid}").strip()[:80],
+            "kind": spec["kind"],
+            "parent_id": spec.get("parent_id"),
+            "position": list(spec.get("position", [0.0, 0.0, 0.0])),
+            "rotation": list(spec.get("rotation", [0.0, 0.0, 0.0])),
+            "scale": list(spec.get("scale", [1.0, 1.0, 1.0])),
+            "size": list(spec.get("size", [1.0, 1.0, 1.0])),
+            "material": copy.deepcopy(spec.get("material")),
+            "model_url": spec.get("model_url"),
+            "template": spec.get("template"),
+            "note": str(spec.get("note", ""))[:240],
+            "created_at": _now_iso(),
+            "updated_at": _now_iso(),
+        }
+        self._objects.append(obj)
+        return obj
+
+    @staticmethod
+    def _default_material(color: Any = None, **overrides: Any) -> dict[str, Any]:
+        mat = {
+            "color": _color(color, "#3fe3ff"),
+            "metalness": 0.1,
+            "roughness": 0.55,
+            "opacity": 1.0,
+            "emissive": "#000000",
+            "emissive_intensity": 0.0,
+        }
+        for key in ("metalness", "roughness", "opacity", "emissive", "emissive_intensity"):
+            if key in overrides and overrides[key] is not None:
+                if key == "emissive":
+                    mat[key] = _color(overrides[key], "#000000")
+                elif key == "metalness" or key == "roughness":
+                    mat[key] = max(0.0, min(1.0, _finite(overrides[key], key)))
+                elif key == "opacity":
+                    mat[key] = max(0.05, min(1.0, _finite(overrides[key], key)))
+                elif key == "emissive_intensity":
+                    mat[key] = max(0.0, min(5.0, _finite(overrides[key], key)))
+        return mat
+
+    # ---------------------------------------------------------- création
+    def create_primitive(
+        self,
+        kind: str = "box",
+        *,
+        name: str | None = None,
+        color: str | None = None,
+        position: Any = None,
+        rotation: Any = None,
+        scale: Any = None,
+        size: Any = None,
+        material: dict[str, Any] | None = None,
+        parent: Any = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        kind_norm = str(kind or "box").strip().lower()
+        if kind_norm not in PRIMITIVES:
+            raise Scene3DError(f"primitive_inconnue:{kind_norm}")
+        pos = _vec3(position, "position", [0.0, 0.0, 0.0])
+        rot = _vec3(rotation, "rotation", [0.0, 0.0, 0.0])
+        scl = _vec3(scale, "echelle", [1.0, 1.0, 1.0])
+        if any(v <= 0 or v > 1000 for v in scl):
+            raise Scene3DError("echelle_invalide")
+        sz = _vec3(size, "taille", [1.0, 1.0, 1.0])
+        if any(v <= 0 or v > 1000 for v in sz):
+            raise Scene3DError("taille_invalide")
+        mat_in = material if isinstance(material, dict) else {}
+        mat = self._default_material(color if color is not None else mat_in.get("color"), **mat_in)
+        with self._lock:
+            parent_id = None
+            if parent is not None:
+                parent_obj = self._find_one_locked(parent)
+                parent_id = parent_obj["id"] if parent_obj else None
+            self._push_undo_locked()
+            obj = self._new_object_locked(
+                {
+                    "kind": kind_norm,
+                    "name": name,
+                    "position": pos,
+                    "rotation": rot,
+                    "scale": scl,
+                    "size": sz,
+                    "material": mat,
+                    "parent_id": parent_id,
+                    "note": note,
+                }
+            )
+            self._selected_id = obj["id"]
+            result = copy.deepcopy(obj)
+            state = self.state()
+        self._commit("create_primitive")
+        return {"ok": True, "object": result, "state": state}
+
+    def create_procedural_model(
+        self,
+        template: str = "robot",
+        *,
+        name: str | None = None,
+        position: Any = None,
+        rotation: Any = None,
+        scale: Any = None,
+        color: str | None = None,
+        scale_factor: float = 1.0,
+    ) -> dict[str, Any]:
+        """Assemblage procédural de primitives (pas une génération IA 3D)."""
+        tpl = _norm(template)
+        base_pos = _vec3(position, "position", [0.0, 0.0, 0.0])
+        base_rot = _vec3(rotation, "rotation", [0.0, 0.0, 0.0])
+        base_scale = _vec3(scale, "echelle", [1.0, 1.0, 1.0])
+        sf = _finite(scale_factor, "facteur_echelle")
+        if sf <= 0:
+            raise Scene3DError("facteur_echelle_invalide")
+        base_scale = [v * sf for v in base_scale]
+        main_color = _color(color, "#3fe3ff")
+        parts: list[dict[str, Any]] = []
+        if tpl in ("robot", "automate"):
+            parts = [
+                {"kind": "box", "suffix": "corps", "position": [0, 1.0, 0], "size": [0.7, 0.9, 0.4], "color": main_color, "material": {"metalness": 0.6, "roughness": 0.3}},
+                {"kind": "sphere", "suffix": "tete", "position": [0, 1.75, 0], "size": [0.5, 0.5, 0.5], "color": "#d8e6f0", "material": {"metalness": 0.4, "roughness": 0.3}},
+                {"kind": "box", "suffix": "bras_gauche", "position": [-0.55, 1.05, 0], "size": [0.18, 0.75, 0.18], "color": main_color},
+                {"kind": "box", "suffix": "bras_droit", "position": [0.55, 1.05, 0], "size": [0.18, 0.75, 0.18], "color": main_color},
+                {"kind": "box", "suffix": "jambe_gauche", "position": [-0.2, 0.3, 0], "size": [0.22, 0.6, 0.24], "color": "#46515f"},
+                {"kind": "box", "suffix": "jambe_droite", "position": [0.2, 0.3, 0], "size": [0.22, 0.6, 0.24], "color": "#46515f"},
+                {"kind": "sphere", "suffix": "oeil_gauche", "position": [-0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#3fe3ff", "material": {"emissive": "#3fe3ff", "emissive_intensity": 1.2}},
+                {"kind": "sphere", "suffix": "oeil_droit", "position": [0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#3fe3ff", "material": {"emissive": "#3fe3ff", "emissive_intensity": 1.2}},
+            ]
+        elif tpl in ("maison", "house"):
+            parts = [
+                {"kind": "box", "suffix": "corps", "position": [0, 1.3, 0], "size": [3.2, 2.6, 2.6], "color": "#e6dccf"},
+                {"kind": "cone", "suffix": "toit", "position": [0, 3.15, 0], "size": [3.6, 1.4, 3.0], "color": "#a3472d"},
+                {"kind": "box", "suffix": "porte", "position": [0, 0.9, 1.32], "size": [0.75, 1.8, 0.08], "color": "#5a3a24"},
+                {"kind": "box", "suffix": "fenetre", "position": [1.0, 1.55, 1.32], "size": [0.65, 0.65, 0.06], "color": "#8ed8ff", "material": {"opacity": 0.75, "metalness": 0.2}},
+                {"kind": "box", "suffix": "fenetre_gauche", "position": [-1.0, 1.55, 1.32], "size": [0.65, 0.65, 0.06], "color": "#8ed8ff", "material": {"opacity": 0.75, "metalness": 0.2}},
+                {"kind": "box", "suffix": "cheminee", "position": [0.9, 3.45, -0.4], "size": [0.45, 1.2, 0.45], "color": "#8d6e63"},
+            ]
+        elif tpl in ("piscine", "pool"):
+            parts = [
+                {"kind": "box", "suffix": "bord", "position": [0, 0.06, 0], "size": [3.0, 0.12, 2.0], "color": "#d9dde2"},
+                {"kind": "box", "suffix": "eau", "position": [0, 0.08, 0], "size": [2.6, 0.08, 1.6], "color": "#2bb8ff", "material": {"opacity": 0.72, "roughness": 0.12, "metalness": 0.1}},
+            ]
+        elif tpl in ("chaise", "chair"):
+            parts = [
+                {"kind": "box", "suffix": "assise", "position": [0, 0.46, 0], "size": [0.55, 0.08, 0.55], "color": main_color},
+                {"kind": "box", "suffix": "dossier", "position": [0, 0.82, -0.24], "size": [0.55, 0.7, 0.08], "color": main_color},
+                {"kind": "cylinder", "suffix": "pied_1", "position": [-0.22, 0.22, -0.22], "size": [0.06, 0.44, 0.06], "color": "#7f8c9a", "material": {"metalness": 0.7}},
+                {"kind": "cylinder", "suffix": "pied_2", "position": [0.22, 0.22, -0.22], "size": [0.06, 0.44, 0.06], "color": "#7f8c9a", "material": {"metalness": 0.7}},
+                {"kind": "cylinder", "suffix": "pied_3", "position": [-0.22, 0.22, 0.22], "size": [0.06, 0.44, 0.06], "color": "#7f8c9a", "material": {"metalness": 0.7}},
+                {"kind": "cylinder", "suffix": "pied_4", "position": [0.22, 0.22, 0.22], "size": [0.06, 0.44, 0.06], "color": "#7f8c9a", "material": {"metalness": 0.7}},
+            ]
+        elif tpl in ("table",):
+            parts = [
+                {"kind": "box", "suffix": "plateau", "position": [0, 0.75, 0], "size": [1.6, 0.08, 0.9], "color": main_color},
+                {"kind": "box", "suffix": "pied_gauche", "position": [-0.7, 0.37, 0], "size": [0.08, 0.74, 0.7], "color": "#475569", "material": {"metalness": 0.6}},
+                {"kind": "box", "suffix": "pied_droit", "position": [0.7, 0.37, 0], "size": [0.08, 0.74, 0.7], "color": "#475569", "material": {"metalness": 0.6}},
+            ]
+        elif tpl in ("arbre", "tree"):
+            parts = [
+                {"kind": "cylinder", "suffix": "tronc", "position": [0, 0.9, 0], "size": [0.28, 1.8, 0.28], "color": "#7a5230"},
+                {"kind": "sphere", "suffix": "feuillage", "position": [0, 2.4, 0], "size": [1.6, 1.6, 1.6], "color": "#2f9e44"},
+            ]
+        else:
+            raise Scene3DError(f"modele_procedural_inconnu:{template}")
+        group_name = (name or tpl).strip()[:60] or tpl
+        mat = self._default_material(main_color)
+        with self._lock:
+            if len(self._objects) + len(parts) + 1 > MAX_OBJECTS:
+                raise Scene3DError("limite_objets_atteinte")
+            self._push_undo_locked()
+            group = self._new_object_locked(
+                {
+                    "kind": "box",
+                    "name": group_name,
+                    "position": base_pos,
+                    "rotation": base_rot,
+                    "scale": base_scale,
+                    "size": [1.0, 1.0, 1.0],
+                    "material": mat,
+                    "template": tpl,
+                    "note": f"assemblage procédural de primitives ({tpl})",
+                }
+            )
+            children: list[dict[str, Any]] = []
+            for idx, part in enumerate(parts):
+                pmat = self._default_material(part.get("color", main_color), **part.get("material", {}))
+                child = self._new_object_locked(
+                    {
+                        "kind": part["kind"],
+                        "name": f"{group_name}_{part.get('suffix', idx)}",
+                        "parent_id": group["id"],
+                        "position": part.get("position", [0, 0, 0]),
+                        "rotation": part.get("rotation", [0, 0, 0]),
+                        "scale": part.get("scale", [1, 1, 1]),
+                        "size": part.get("size", [1, 1, 1]),
+                        "material": pmat,
+                        "note": f"partie de {group_name}",
+                    }
+                )
+                children.append(copy.deepcopy(child))
+            # Le groupe porte le transform ; ses enfants sont des parties locales.
+            # On masque le volume du parent dans le rendu (kind=group côté UI).
+            group["kind"] = "group"
+            self._selected_id = group["id"]
+            result = {"group": copy.deepcopy(group), "children": children}
+            state = self.state()
+        self._commit("create_procedural_model")
+        return {
+            "ok": True,
+            **result,
+            "state": state,
+            "note": "Assemblage procédural de primitives, pas une génération 3D par IA.",
+        }
+
+    def add_imported_model(
+        self,
+        name: str,
+        model_url: str,
+        *,
+        position: Any = None,
+        rotation: Any = None,
+        scale: Any = None,
+        color: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(model_url, str) or not model_url.strip():
+            raise Scene3DError("url_modele_manquante")
+        pos = _vec3(position, "position", [0.0, 0.0, 0.0])
+        rot = _vec3(rotation, "rotation", [0.0, 0.0, 0.0])
+        scl = _vec3(scale, "echelle", [1.0, 1.0, 1.0])
+        if any(v <= 0 for v in scl):
+            raise Scene3DError("echelle_invalide")
+        with self._lock:
+            self._push_undo_locked()
+            obj = self._new_object_locked(
+                {
+                    "kind": "imported",
+                    "name": name or "modele_importe",
+                    "position": pos,
+                    "rotation": rot,
+                    "scale": scl,
+                    "size": [1.0, 1.0, 1.0],
+                    "material": self._default_material(color or "#cccccc"),
+                    "model_url": model_url.strip(),
+                    "note": "modèle GLB/GLTF importé",
+                }
+            )
+            self._selected_id = obj["id"]
+            result = copy.deepcopy(obj)
+            state = self.state()
+        self._commit("import_3d_model")
+        return {"ok": True, "object": result, "state": state}
+
+    # --------------------------------------------------------- transformations
+    def move_object(
+        self,
+        *,
+        name: Any = None,
+        id: Any = None,
+        objects: Any = None,
+        dx: float | None = None,
+        dy: float | None = None,
+        dz: float | None = None,
+        position: Any = None,
+        direction: str | None = None,
+        distance: float | None = None,
+        relative_to: Any = None,
+        relation: str | None = None,
+        axis: str | None = None,
+    ) -> dict[str, Any]:
+        refs = self._target_refs(name, id, objects)
+        with self._lock:
+            targets = self._resolve_targets_locked(refs)
+            delta = [0.0, 0.0, 0.0]
+            absolute = _vec3(position, "position") if position is not None else None
+            if direction is not None:
+                dist = _finite(distance if distance is not None else 1.0, "distance")
+                mapping = {
+                    "gauche": (-dist, 0, 0), "left": (-dist, 0, 0),
+                    "droite": (dist, 0, 0), "right": (dist, 0, 0),
+                    "haut": (0, dist, 0), "up": (0, dist, 0),
+                    "bas": (0, -dist, 0), "down": (0, -dist, 0),
+                    "avant": (0, 0, dist), "forward": (0, 0, dist), "front": (0, 0, dist),
+                    "arriere": (0, 0, -dist), "back": (0, 0, -dist), "backward": (0, 0, -dist),
+                }
+                key = _norm(direction)
+                if key not in mapping:
+                    raise Scene3DError(f"direction_inconnue:{direction}")
+                delta = list(mapping[key])
+            elif axis is not None and distance is not None:
+                ax = _axis_index(axis)
+                delta[ax] = _finite(distance, "distance")
+            elif dx is not None or dy is not None or dz is not None:
+                delta = [_finite(dx or 0.0, "dx"), _finite(dy or 0.0, "dy"), _finite(dz or 0.0, "dz")]
+
+            if relative_to is not None or relation is not None:
+                anchor = self._find_one_locked(relative_to if relative_to is not None else targets[0])
+                rel = _norm(relation or "a_cote")
+                if anchor is None:
+                    raise Scene3DError("objet_reference_introuvable")
+                if relation is None and relative_to is not None:
+                    rel = "a_cote"
+                # Place le premier objet ciblé par rapport à l'ancre.
+                target = targets[0]
+                spacing = 0.25
+                ax_t, ax_a = self._half_extents(target), self._half_extents(anchor)
+                base = list(anchor["position"])
+                offsets = {
+                    "a_cote": [ax_a[0] + ax_t[0] + spacing, 0, 0],
+                    "next_to": [ax_a[0] + ax_t[0] + spacing, 0, 0],
+                    "gauche": [-ax_a[0] - ax_t[0] - spacing, 0, 0],
+                    "left": [-ax_a[0] - ax_t[0] - spacing, 0, 0],
+                    "droite": [ax_a[0] + ax_t[0] + spacing, 0, 0],
+                    "right": [ax_a[0] + ax_t[0] + spacing, 0, 0],
+                    "au_dessus": [0, ax_a[1] + ax_t[1] + spacing, 0],
+                    "above": [0, ax_a[1] + ax_t[1] + spacing, 0],
+                    "dessous": [0, -ax_a[1] - ax_t[1] - spacing, 0],
+                    "below": [0, -ax_a[1] - ax_t[1] - spacing, 0],
+                    "devant": [0, 0, ax_a[2] + ax_t[2] + spacing],
+                    "front": [0, 0, ax_a[2] + ax_t[2] + spacing],
+                    "derriere": [0, 0, -ax_a[2] - ax_t[2] - spacing],
+                    "behind": [0, 0, -ax_a[2] - ax_t[2] - spacing],
+                }
+                if rel not in offsets:
+                    raise Scene3DError(f"relation_inconnue:{relation}")
+                absolute = [base[i] + offsets[rel][i] for i in range(3)]
+                targets = [target]
+
+            self._push_undo_locked()
+            changed = []
+            for obj in targets:
+                if absolute is not None:
+                    new_pos = list(absolute)
+                else:
+                    new_pos = [obj["position"][i] + delta[i] for i in range(3)]
+                _validate_position(new_pos)
+                obj["position"] = new_pos
+                obj["updated_at"] = _now_iso()
+                changed.append(copy.deepcopy(obj))
+            state = self.state()
+        self._commit("move_object")
+        return {"ok": True, "objects": changed, "state": state}
+
+    def set_object_position(self, *, name: Any = None, id: Any = None, objects: Any = None, position: Any = None) -> dict[str, Any]:
+        if position is None:
+            raise Scene3DError("position_manquante")
+        return self.move_object(name=name, id=id, objects=objects, position=position)
+
+    def rotate_object(
+        self,
+        *,
+        name: Any = None,
+        id: Any = None,
+        objects: Any = None,
+        axis: str = "y",
+        degrees: float | None = None,
+        rotation: Any = None,
+        mode: str = "relative",
+    ) -> dict[str, Any]:
+        refs = self._target_refs(name, id, objects)
+        with self._lock:
+            targets = self._resolve_targets_locked(refs)
+            self._push_undo_locked()
+            changed = []
+            if rotation is not None:
+                rot_abs = _vec3(rotation, "rotation")
+                for obj in targets:
+                    obj["rotation"] = [float(v) for v in rot_abs]
+                    obj["updated_at"] = _now_iso()
+                    changed.append(copy.deepcopy(obj))
+            else:
+                if degrees is None:
+                    raise Scene3DError("angle_manquant")
+                deg = _finite(degrees, "angle")
+                ax_idx = _axis_index(axis)
+                if _norm(mode) in ("absolute", "absolu", "set", "definir"):
+                    for obj in targets:
+                        rot = list(obj["rotation"])
+                        rot[ax_idx] = deg
+                        obj["rotation"] = [_wrap_angle(v) for v in rot]
+                        obj["updated_at"] = _now_iso()
+                        changed.append(copy.deepcopy(obj))
+                else:
+                    for obj in targets:
+                        rot = list(obj["rotation"])
+                        rot[ax_idx] = _wrap_angle(rot[ax_idx] + deg)
+                        obj["rotation"] = rot
+                        obj["updated_at"] = _now_iso()
+                        changed.append(copy.deepcopy(obj))
+            state = self.state()
+        self._commit("rotate_object")
+        return {"ok": True, "objects": changed, "state": state}
+
+    def set_object_rotation(self, *, name: Any = None, id: Any = None, objects: Any = None, rotation: Any = None) -> dict[str, Any]:
+        if rotation is None:
+            raise Scene3DError("rotation_manquante")
+        return self.rotate_object(name=name, id=id, objects=objects, rotation=rotation)
+
+    def scale_object(
+        self,
+        *,
+        name: Any = None,
+        id: Any = None,
+        objects: Any = None,
+        factor: float | None = None,
+        axis: str | None = None,
+        scale: Any = None,
+        mode: str = "relative",
+    ) -> dict[str, Any]:
+        refs = self._target_refs(name, id, objects)
+        with self._lock:
+            targets = self._resolve_targets_locked(refs)
+            self._push_undo_locked()
+            changed = []
+            for obj in targets:
+                current = list(obj["scale"])
+                if scale is not None:
+                    new_scale = _vec3(scale, "echelle")
+                else:
+                    fac = _finite(factor if factor is not None else 1.0, "facteur")
+                    if fac <= 0:
+                        raise Scene3DError("facteur_positif_requis")
+                    if _norm(mode) in ("absolute", "absolu", "set", "definir"):
+                        new_scale = [fac, fac, fac]
+                    elif axis is not None:
+                        idx = _axis_index(axis)
+                        new_scale = list(current)
+                        new_scale[idx] = current[idx] * fac
+                    else:
+                        new_scale = [v * fac for v in current]
+                if any(v <= 0 or v > 1000 for v in new_scale):
+                    raise Scene3DError("echelle_invalide")
+                obj["scale"] = new_scale
+                obj["updated_at"] = _now_iso()
+                changed.append(copy.deepcopy(obj))
+            state = self.state()
+        self._commit("scale_object")
+        return {"ok": True, "objects": changed, "state": state}
+
+    def set_object_scale(self, *, name: Any = None, id: Any = None, objects: Any = None, scale: Any = None) -> dict[str, Any]:
+        if scale is None:
+            raise Scene3DError("echelle_manquante")
+        return self.scale_object(name=name, id=id, objects=objects, scale=scale)
+
+    def set_material(
+        self,
+        *,
+        name: Any = None,
+        id: Any = None,
+        objects: Any = None,
+        color: str | None = None,
+        material: Any = None,
+        metalness: float | None = None,
+        roughness: float | None = None,
+        opacity: float | None = None,
+        emissive: str | None = None,
+        emissive_intensity: float | None = None,
+    ) -> dict[str, Any]:
+        refs = self._target_refs(name, id, objects)
+        overrides: dict[str, Any] = {}
+        if isinstance(material, dict):
+            overrides.update(material)
+        if color is not None:
+            overrides["color"] = color
+        if metalness is not None:
+            overrides["metalness"] = metalness
+        if roughness is not None:
+            overrides["roughness"] = roughness
+        if opacity is not None:
+            overrides["opacity"] = opacity
+        if emissive is not None:
+            overrides["emissive"] = emissive
+        if emissive_intensity is not None:
+            overrides["emissive_intensity"] = emissive_intensity
+        if not overrides:
+            raise Scene3DError("aucune_propriete_materiau")
+        allowed = {"color", "metalness", "roughness", "opacity", "emissive", "emissive_intensity"}
+        unknown = set(overrides) - allowed
+        if unknown:
+            raise Scene3DError(f"propriete_materiau_inconnue:{','.join(sorted(unknown))}")
+        with self._lock:
+            targets = self._resolve_targets_locked(refs)
+            self._push_undo_locked()
+            changed = []
+            for obj in targets:
+                mat = copy.deepcopy(obj["material"])
+                if "color" in overrides:
+                    mat["color"] = _color(overrides["color"], mat.get("color", "#3fe3ff"))
+                if "metalness" in overrides:
+                    mat["metalness"] = max(0.0, min(1.0, _finite(overrides["metalness"], "metalness")))
+                if "roughness" in overrides:
+                    mat["roughness"] = max(0.0, min(1.0, _finite(overrides["roughness"], "roughness")))
+                if "opacity" in overrides:
+                    mat["opacity"] = max(0.05, min(1.0, _finite(overrides["opacity"], "opacity")))
+                if "emissive" in overrides:
+                    mat["emissive"] = _color(overrides["emissive"], "#000000")
+                if "emissive_intensity" in overrides:
+                    mat["emissive_intensity"] = max(0.0, min(5.0, _finite(overrides["emissive_intensity"], "emissive_intensity")))
+                obj["material"] = mat
+                obj["updated_at"] = _now_iso()
+                changed.append(copy.deepcopy(obj))
+            state = self.state()
+        self._commit("set_material")
+        return {"ok": True, "objects": changed, "state": state}
+
+    def change_color(self, *, name: Any = None, id: Any = None, objects: Any = None, color: str) -> dict[str, Any]:
+        return self.set_material(name=name, id=id, objects=objects, color=color)
+
+    def change_material(self, *, name: Any = None, id: Any = None, objects: Any = None, material: Any = None) -> dict[str, Any]:
+        if not isinstance(material, dict):
+            raise Scene3DError("materiau_invalide")
+        return self.set_material(name=name, id=id, objects=objects, material=material)
+
+    def duplicate_object(self, *, name: Any = None, id: Any = None, offset: Any = None) -> dict[str, Any]:
+        ref = name if name is not None else id
+        with self._lock:
+            source = self._find_one_locked(ref)
+            if source is None:
+                raise Scene3DError("objet_introuvable")
+            # Duplique l'objet et, si c'est un groupe, ses enfants.
+            group_members = [o for o in self._objects if o.get("parent_id") == source["id"]]
+            if len(self._objects) + 1 + len(group_members) > MAX_OBJECTS:
+                raise Scene3DError("limite_objets_atteinte")
+            off = _vec3(offset, "decalage", [0.35, 0.0, 0.0])
+            self._push_undo_locked()
+            clone = copy.deepcopy(source)
+            clone["id"] = self._next_id
+            self._next_id += 1
+            clone["name"] = f"{source['name']}_copie"[:80]
+            clone["position"] = [source["position"][i] + off[i] for i in range(3)]
+            clone["parent_id"] = source.get("parent_id")
+            clone["created_at"] = clone["updated_at"] = _now_iso()
+            self._objects.append(clone)
+            children = []
+            for member in group_members:
+                child = copy.deepcopy(member)
+                child["id"] = self._next_id
+                self._next_id += 1
+                child["name"] = f"{clone['name']}_{member['name']}"[:80]
+                child["parent_id"] = clone["id"]
+                child["created_at"] = child["updated_at"] = _now_iso()
+                self._objects.append(child)
+                children.append(copy.deepcopy(child))
+            result = copy.deepcopy(clone)
+            state = self.state()
+        self._commit("duplicate_object")
+        return {"ok": True, "object": result, "children": children, "state": state}
+
+    def delete_object(self, *, name: Any = None, id: Any = None, objects: Any = None) -> dict[str, Any]:
+        refs = self._target_refs(name, id, objects)
+        with self._lock:
+            targets = self._resolve_targets_locked(refs)
+            ids = {o["id"] for o in targets}
+            # Suppression en cascade des enfants de groupes.
+            changed = True
+            while changed:
+                changed = False
+                for o in self._objects:
+                    if o.get("parent_id") in ids and o["id"] not in ids:
+                        ids.add(o["id"])
+                        changed = True
+            self._push_undo_locked()
+            self._objects = [o for o in self._objects if o["id"] not in ids]
+            if self._selected_id in ids:
+                self._selected_id = None
+            state = self.state()
+        self._commit("delete_object")
+        return {"ok": True, "deleted": sorted(ids), "state": state}
+
+    def group_objects(self, *, objects: Any, name: str | None = None) -> dict[str, Any]:
+        if not isinstance(objects, (list, tuple)) or len(objects) < 2:
+            raise Scene3DError("au_moins_deux_objets_requis")
+        with self._lock:
+            targets = [o for o in self._resolve_targets_locked(objects) if o["kind"] != "group"]
+            if len(targets) < 2:
+                raise Scene3DError("au_moins_deux_objets_requis")
+            self._push_undo_locked()
+            # Groupe positionné au barycentre, enfants placés en coordonnées locales.
+            center = [sum(o["position"][i] for o in targets) / len(targets) for i in range(3)]
+            group = self._new_object_locked(
+                {
+                    "kind": "group",
+                    "name": name or "groupe",
+                    "position": center,
+                    "rotation": [0, 0, 0],
+                    "scale": [1, 1, 1],
+                    "size": [1, 1, 1],
+                    "material": self._default_material("#ffffff"),
+                    "note": "groupe",
+                }
+            )
+            for obj in targets:
+                obj["parent_id"] = group["id"]
+                obj["position"] = [obj["position"][i] - center[i] for i in range(3)]
+                obj["updated_at"] = _now_iso()
+            self._selected_id = group["id"]
+            state = self.state()
+        self._commit("group_objects")
+        return {"ok": True, "group": copy.deepcopy(group), "state": state}
+
+    def ungroup_objects(self, *, name: Any = None, id: Any = None) -> dict[str, Any]:
+        ref = name if name is not None else id
+        with self._lock:
+            group = self._find_one_locked(ref)
+            if group is None:
+                raise Scene3DError("objet_introuvable")
+            children = [o for o in self._objects if o.get("parent_id") == group["id"]]
+            if not children:
+                raise Scene3DError("objet_n_est_pas_un_groupe")
+            self._push_undo_locked()
+            gpos = group["position"]
+            for child in children:
+                child["parent_id"] = None
+                child["position"] = [child["position"][i] + gpos[i] for i in range(3)]
+                child["updated_at"] = _now_iso()
+            self._objects = [o for o in self._objects if o["id"] != group["id"]]
+            self._selected_id = children[0]["id"] if children else None
+            state = self.state()
+        self._commit("ungroup_objects")
+        return {"ok": True, "children": [copy.deepcopy(c) for c in children], "state": state}
+
+    def align_objects(self, *, objects: Any, axis: str = "x", spacing: float | None = None) -> dict[str, Any]:
+        """Aligne plusieurs objets sur un axe (et les espace régulièrement si demandé)."""
+        if not isinstance(objects, (list, tuple)) or len(objects) < 2:
+            raise Scene3DError("au_moins_deux_objets_requis")
+        idx = _axis_index(axis)
+        with self._lock:
+            targets = self._resolve_targets_locked(objects)
+            if len(targets) < 2:
+                raise Scene3DError("au_moins_deux_objets_requis")
+            self._push_undo_locked()
+            ref_value = targets[0]["position"][idx]
+            if spacing is None:
+                new_values = [ref_value] * len(targets)
+            else:
+                gap = _finite(spacing, "espacement")
+                step = abs(gap)
+                order = sorted(targets, key=lambda o: o["position"][idx])
+                total = step * (len(order) - 1)
+                start = ref_value - total / 2.0
+                new_values = []
+                pos_map = {}
+                for i, obj in enumerate(order):
+                    pos_map[obj["id"]] = start + i * step
+                new_values = [pos_map[o["id"]] for o in targets]
+            for obj, val in zip(targets, new_values, strict=True):
+                obj["position"][idx] = val
+                obj["updated_at"] = _now_iso()
+            state = self.state()
+            changed = [copy.deepcopy(o) for o in targets]
+        self._commit("align_objects")
+        return {"ok": True, "objects": changed, "axis": "xyz"[idx], "state": state}
+
+    def select_object(self, *, name: Any = None, id: Any = None, clear: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if clear or (name is None and id is None):
+                self._selected_id = None
+                obj = None
+            else:
+                obj = self._find_one_locked(name if name is not None else id)
+                self._selected_id = obj["id"] if obj else None
+            state = self.state()
+        self._emit()
+        return {"ok": True, "selected": copy.deepcopy(obj), "selected_id": self._selected_id, "state": state}
+
+    def get_object_properties(self, *, name: Any = None, id: Any = None) -> dict[str, Any]:
+        with self._lock:
+            obj = self._find_one_locked(name if name is not None else id)
+            if obj is None:
+                raise Scene3DError("objet_introuvable")
+            children = [
+                copy.deepcopy(o) for o in self._objects if o.get("parent_id") == obj["id"]
+            ]
+            return {"ok": True, "object": copy.deepcopy(obj), "children": children, "state": self.state()}
+
+    def get_scene_objects(self, *, name_contains: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            objs = copy.deepcopy(self._objects)
+            if name_contains:
+                q = _norm(name_contains)
+                objs = [o for o in objs if q in _norm(o["name"])]
+            return {
+                "ok": True,
+                "objects": objs,
+                "selected_id": self._selected_id,
+                "mode": self._mode,
+                "scene": self._scene_name,
+                "count": len(objs),
+            }
+
+    # ------------------------------------------------------------- mise à jour UI
+    def update_object(
+        self,
+        obj_id: Any,
+        *,
+        name: str | None = None,
+        position: Any = None,
+        rotation: Any = None,
+        scale: Any = None,
+        size: Any = None,
+        material: Any = None,
+        color: str | None = None,
+        note: str | None = None,
+        parent_id: Any = None,
+        update_parent: bool = False,
+    ) -> dict[str, Any]:
+        """Mise à jour atomique (une seule entrée d'historique) depuis l'éditeur."""
+        with self._lock:
+            obj = self._find_one_locked(obj_id)
+            if obj is None:
+                raise Scene3DError("objet_introuvable")
+            self._push_undo_locked()
+            if name is not None:
+                clean = str(name).strip()[:80]
+                if clean:
+                    obj["name"] = clean
+            if position is not None:
+                pos = _vec3(position, "position")
+                _validate_position(pos)
+                obj["position"] = pos
+            if rotation is not None:
+                obj["rotation"] = [_wrap_angle(v) for v in _vec3(rotation, "rotation")]
+            if scale is not None:
+                scl = _vec3(scale, "echelle")
+                if any(v <= 0 or v > 1000 for v in scl):
+                    raise Scene3DError("echelle_invalide")
+                obj["scale"] = scl
+            if size is not None:
+                sz = _vec3(size, "taille")
+                if any(v <= 0 or v > 1000 for v in sz):
+                    raise Scene3DError("taille_invalide")
+                obj["size"] = sz
+            if note is not None:
+                obj["note"] = str(note)[:240]
+            if update_parent:
+                obj["parent_id"] = int(parent_id) if parent_id is not None else None
+            mat = copy.deepcopy(obj["material"])
+            if isinstance(material, dict):
+                for key, value in material.items():
+                    if value is None:
+                        continue
+                    if key == "color":
+                        mat["color"] = _color(value, mat.get("color", "#3fe3ff"))
+                    elif key in ("metalness", "roughness"):
+                        mat[key] = max(0.0, min(1.0, _finite(value, key)))
+                    elif key == "opacity":
+                        mat["opacity"] = max(0.05, min(1.0, _finite(value, "opacity")))
+                    elif key == "emissive":
+                        mat["emissive"] = _color(value, "#000000")
+                    elif key == "emissive_intensity":
+                        mat["emissive_intensity"] = max(0.0, min(5.0, _finite(value, "emissive_intensity")))
+            if color is not None:
+                mat["color"] = _color(color, mat.get("color", "#3fe3ff"))
+            obj["material"] = mat
+            obj["updated_at"] = _now_iso()
+            changed = copy.deepcopy(obj)
+            state = self.state()
+        self._commit("update_object")
+        return {"ok": True, "object": changed, "state": state}
+
+    # ------------------------------------------------------------- modes
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        mode_norm = str(mode or "").strip().lower()
+        if mode_norm not in MODES:
+            raise Scene3DError(f"mode_3d_invalide:{mode}")
+        with self._lock:
+            self._mode = mode_norm
+            state = self.state()
+        self._emit()
+        return {"ok": True, "state": state}
+
+    def _half_extents(self, obj: dict[str, Any]) -> list[float]:
+        size = obj.get("size") or [1.0, 1.0, 1.0]
+        scale = obj.get("scale") or [1.0, 1.0, 1.0]
+        return [abs(size[i] * scale[i]) / 2.0 for i in range(3)]
+
+
+# ------------------------------------------------------------------ utilitaires
+def _validate_position(pos: list[float]) -> None:
+    for value in pos:
+        if not math.isfinite(value) or abs(value) > 10000:
+            raise Scene3DError("position_hors_limites")
+
+
+def _axis_index(axis: str) -> int:
+    key = _norm(axis)
+    mapping = {"x": 0, "y": 1, "z": 2, "horizontal": 0, "vertical": 1, "profondeur": 2}
+    if key not in mapping:
+        raise Scene3DError(f"axe_inconnu:{axis}")
+    return mapping[key]
+
+
+def _wrap_angle(deg: float) -> float:
+    out = math.fmod(float(deg), 360.0)
+    if out > 180.0:
+        out -= 360.0
+    if out <= -180.0:
+        out += 360.0
+    return round(out, 6)
+
+
+class SceneLibrary:
+    """Sauvegarde / chargement des scènes nommées dans ``data/scenes``."""
+
+    def __init__(self, store: SceneStore, directory: str | Path) -> None:
+        self.store = store
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _slug(name: str) -> str:
+        raw = _norm(name).replace(" ", "_")
+        raw = re.sub(r"[^a-z0-9_\-]", "", raw)
+        return raw[:60] or "scene"
+
+    def save_scene(self, name: str | None = None) -> dict[str, Any]:
+        doc = self.store.export_document()
+        scene_name = (name or doc.get("scene") or "scene").strip()[:60] or "scene"
+        doc["scene"] = scene_name
+        slug = self._slug(scene_name)
+        target = self.directory / f"{slug}.json"
+        with self._lock:
+            target.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        with self.store._lock:  # noqa: SLF001
+            self.store._scene_name = scene_name
+        self.store._emit()
+        return {"ok": True, "scene": scene_name, "slug": slug, "file": str(target.name), "objects": len(doc["objects"])}
+
+    def load_scene(self, name: str) -> dict[str, Any]:
+        slug = self._slug(name)
+        target = self.directory / f"{slug}.json"
+        if not target.exists():
+            # Permet de retrouver une scène par son nom enregistré sans slug exact.
+            matches = list(self.directory.glob("*.json"))
+            found = None
+            for path in matches:
+                try:
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if _norm(doc.get("scene", path.stem)) == _norm(name):
+                    found = (path, doc)
+                    break
+            if found is None:
+                raise Scene3DError(f"scene_introuvable:{name}")
+            target, doc = found
+        else:
+            try:
+                doc = json.loads(target.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                raise Scene3DError(f"scene_corrompue:{name}") from exc
+        state = self.store.load_document(doc, scene_name=doc.get("scene") or name)
+        return {"ok": True, "scene": state["scene"], "objects": len(state["objects"]), "state": state}
+
+    def list_scenes(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for path in sorted(self.directory.glob("*.json")):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            out.append(
+                {
+                    "name": doc.get("scene") or path.stem,
+                    "file": path.name,
+                    "objects": len(doc.get("objects") or []),
+                    "mode": doc.get("mode", "lab"),
+                }
+            )
+        return out
+
+    def delete_scene(self, name: str) -> bool:
+        slug = self._slug(name)
+        target = self.directory / f"{slug}.json"
+        if target.exists():
+            target.unlink()
+            return True
+        for path in self.directory.glob("*.json"):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if _norm(doc.get("scene", path.stem)) == _norm(name):
+                path.unlink()
+                return True
+        return False

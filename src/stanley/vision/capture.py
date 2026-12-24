@@ -46,6 +46,11 @@ class CameraCapture:
             cap.release()
         return False
 
+    @property
+    def video(self) -> cv2.VideoCapture | None:
+        """Capture OpenCV brute, à utiliser uniquement par le thread vision."""
+        return self._cap
+
     def read(self) -> np.ndarray | None:
         if self._cap is None:
             return None

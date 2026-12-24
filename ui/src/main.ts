@@ -1,5 +1,9 @@
 import "./style.css";
 import { initBackground } from "./bg";
+import { createNotes } from "./notes";
+import { createScene3D, Scene3DApi } from "./scene3d";
+import { createSettings } from "./settings";
+import { createAssistant } from "./assistant";
 
 // ---------------------------------------------------------------------------
 // Types des messages serveur
@@ -40,12 +44,29 @@ interface Snapshot {
     handedness: string;
     confidence: number;
     pointer: [number, number];
-    pinch_ratio: number;
     finger_count: number;
     palm_facing: boolean;
     hand_size: number;
     thumb_extended: boolean;
   }>;
+}
+
+interface FaceInfo {
+  track_id?: number;
+  known: boolean;
+  name: string | null;
+  score: number;
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+}
+
+interface FacesState {
+  count: number;
+  faces: FaceInfo[];
+  ts: number;
+  recognition: boolean;
 }
 
 interface CameraStatus {
@@ -55,13 +76,65 @@ interface CameraStatus {
   fps?: number;
 }
 
+interface AgentSettings {
+  enabled?: boolean;
+  observation_enabled?: boolean;
+  spontaneous_enabled?: boolean;
+  exploration_enabled?: boolean;
+  visual_memory_enabled?: boolean;
+}
+
+interface LedStatus {
+  supported: boolean;
+  requested_state: string;
+  requested_color: string;
+  applied: boolean;
+  actual: string;
+  reason: string;
+}
+
+interface VisualObject {
+  name: string;
+  description?: string;
+  location?: string;
+  confidence?: number;
+  last_seen?: string;
+  user_info?: string;
+}
+
+interface VisualMemoryStats {
+  objects?: number;
+  observations?: number;
+  session_observations?: number;
+}
+
+interface AgentStatus {
+  emergency: boolean;
+  camera?: { mode?: string; position?: { pan: number; tilt: number; zoom: number } };
+  led?: LedStatus;
+  proactive?: Record<string, unknown>;
+  visual_memory?: VisualMemoryStats;
+  settings?: AgentSettings;
+}
+
 interface StatusPayload {
   camera: CameraStatus;
   menu: { menu_open: boolean };
   gesture: Partial<Snapshot>;
-  settings: { gestures: GestureSettings; audio?: { voice_answers?: boolean } };
-  voice?: Record<string, unknown>;
+  settings: {
+    gestures: GestureSettings;
+    audio?: { voice_answers?: boolean };
+    agent?: AgentSettings;
+  };
+  voice?: Record<string, unknown> & { state?: string; paused?: boolean };
   memory?: Record<string, number>;
+  vision_active?: Record<string, unknown>;
+  agent?: AgentStatus;
+  led?: LedStatus;
+  visual_memory?: VisualMemoryStats;
+  faces?: FacesState & { snapshot?: FacesState };
+  scene3d?: { mode?: string; revision?: number; selected_id?: number | null; count?: number };
+  generation?: { procedural?: { available: boolean }; adapter?: { available: boolean; mode: string } };
 }
 
 interface MenuItemDef {
@@ -70,6 +143,11 @@ interface MenuItemDef {
   sub: string;
   hint: string;
   icon: string;
+}
+
+interface ServerMessage {
+  type: string;
+  [key: string]: any;
 }
 
 // ---------------------------------------------------------------------------
@@ -93,52 +171,111 @@ function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (c) => ESCAPES[c] ?? c);
 }
 
+function toast(text: string, kind: "info" | "success" | "warn" = "info"): void {
+  const toastEl = el<HTMLElement>("toast");
+  toastEl.textContent = text;
+  toastEl.className = `toast show${kind === "info" ? "" : ` ${kind}`}`;
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => toastEl.classList.remove("show"), 3000);
+}
+
+function logEvent(text: string, kind = ""): void {
+  const ul = el<HTMLUListElement>("event-log");
+  const li = document.createElement("li");
+  if (kind) li.className = kind;
+  li.innerHTML = `<span>${new Date().toLocaleTimeString("fr-FR")}</span><span>${escapeHtml(text)}</span>`;
+  ul.prepend(li);
+  while (ul.children.length > 10) ul.lastElementChild?.remove();
+}
+
+function tickClock(): void {
+  const now = new Date();
+  const ct = document.getElementById("clock-time");
+  const cd = document.getElementById("clock-date");
+  if (ct) ct.textContent = now.toLocaleTimeString("fr-FR");
+  if (cd) cd.textContent = now.toLocaleDateString("fr-FR", { weekday: "short", day: "2-digit", month: "short" });
+}
+
 // ---------------------------------------------------------------------------
 // Éléments & état
 // ---------------------------------------------------------------------------
-const SCALE = 1.5;
 const stage = el<HTMLElement>("stage");
 const cursor = el<HTMLElement>("cursor");
-const toastEl = el<HTMLElement>("toast");
 const previewImg = el<HTMLImageElement>("preview");
 const previewWrap = el<HTMLElement>("preview-wrap");
 const previewOverlay = el<HTMLElement>("preview-overlay");
 const connState = el<HTMLElement>("conn-state");
+const vuFill = el<HTMLDivElement>("vu-fill");
+const visionDesc = el<HTMLDivElement>("vision-desc");
+const visionActiveCheckbox = el<HTMLInputElement>("in-vision-active");
+
+const camModeSelect = el<HTMLSelectElement>("cam-mode");
+const camHomeBtn = el<HTMLButtonElement>("cam-home");
+const camPosText = el<HTMLDivElement>("cam-pos-text");
+
+const emergencyBtn = el<HTMLButtonElement>("btn-emergency");
+const agentEnabledCb = el<HTMLInputElement>("in-agent-enabled");
+const agentObservationCb = el<HTMLInputElement>("in-agent-observation");
+const agentSpontaneousCb = el<HTMLInputElement>("in-agent-spontaneous");
+const agentExplorationCb = el<HTMLInputElement>("in-agent-exploration");
+const agentMemoryCb = el<HTMLInputElement>("in-agent-memory");
+const agentApplyBtn = el<HTMLButtonElement>("btn-agent-apply");
+const agentResumeBtn = el<HTMLButtonElement>("btn-agent-resume");
+const memoryClearBtn = el<HTMLButtonElement>("btn-memory-clear");
+const agentStateText = el<HTMLElement>("agent-state-text");
+const agentLedText = el<HTMLElement>("agent-led-text");
+const visualMemoryList = el<HTMLUListElement>("visual-memory-list");
+let agentEmergency = false;
+
+const pagesEl = el<HTMLElement>("pages");
 
 let ws: WebSocket | null = null;
 let menuOpen = false;
 let hoveredId: string | null = null;
+let currentPage: string | null = null;
 let camStatus = "unknown";
 let previewActive = false;
 let snapshot: Snapshot | null = null;
+let vuTimer: number | undefined;
+let voiceState = "off";
+let wasPinching = false;
 
+// Modules pages
+let notesMod: any = null;
+let scene3dMod: any = null;
+let settingsMod: any = null;
+let assistantMod: any = null;
+
+// ---------------------------------------------------------------------------
+// Construction du menu & des doigts
+// ---------------------------------------------------------------------------
 const MENU_ITEMS: MenuItemDef[] = [
   {
     id: "assistant",
     label: "Assistant",
     sub: "Dialogue vocal",
-    hint: "l'assistant vocal arrive à l'étape 2.",
+    hint: "conversation, notes, scène 3D, regarde-moi.",
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4V6z"/><path d="M8 9h8M8 12h5"/></svg>',
   },
   {
     id: "notes",
     label: "Notes",
-    sub: "Mémo rapide",
-    hint: "les notes vocales arrivent à l'étape 2.",
+    sub: "Mémo intelligent",
+    hint: "CRUD, dossiers, IA, recherche.",
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>',
   },
   {
     id: "scene",
     label: "Scène 3D",
-    sub: "Démo visuelle",
-    hint: "la manipulation 3D par gestes arrive à l'étape 3.",
+    sub: "LAB · AR CAM · AR SCREEN",
+    hint: "éditeur 3D, ancrage, manipulation.",
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5l8.5 4.75v9.5L12 21.5l-8.5-4.75v-9.5L12 2.5z"/><path d="M3.5 7.25L12 12l8.5-4.75M12 12v9.5"/></svg>',
   },
   {
     id: "settings",
     label: "Réglages",
-    sub: "Seuils & caméra",
-    hint: "ajuste les seuils dans le panneau Diagnostic à droite.",
+    sub: "Centre de configuration",
+    hint: "IA, caméra, vision, audio, apparence, confidentialité, visages.",
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>',
   },
 ];
@@ -150,9 +287,6 @@ const fingerEls: HTMLElement[] = [];
 
 let toastTimer: number | undefined;
 
-// ---------------------------------------------------------------------------
-// Construction du menu & des doigts
-// ---------------------------------------------------------------------------
 function buildMenu(): void {
   const menu = el("menu");
   for (const def of MENU_ITEMS) {
@@ -192,42 +326,14 @@ function renderFingers(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Toast, journal, horloge
-// ---------------------------------------------------------------------------
-function toast(text: string, kind: "info" | "success" | "warn" = "info"): void {
-  toastEl.textContent = text;
-  toastEl.className = `toast show${kind === "info" ? "" : ` ${kind}`}`;
-  if (toastTimer) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => toastEl.classList.remove("show"), 3000);
-}
-
-function logEvent(text: string, kind = ""): void {
-  const ul = el<HTMLUListElement>("event-log");
-  const li = document.createElement("li");
-  if (kind) li.className = kind;
-  li.innerHTML = `<span>${new Date().toLocaleTimeString("fr-FR")}</span><span>${escapeHtml(text)}</span>`;
-  ul.prepend(li);
-  while (ul.children.length > 10) ul.lastElementChild?.remove();
-}
-
-function tickClock(): void {
-  const now = new Date();
-  el("clock-time").textContent = now.toLocaleTimeString("fr-FR");
-  el("clock-date").textContent = now.toLocaleDateString("fr-FR", {
-    weekday: "short",
-    day: "2-digit",
-    month: "short",
-  });
-}
-
-// ---------------------------------------------------------------------------
 // Menu & sélection
 // ---------------------------------------------------------------------------
 function setMenuOpen(open: boolean): void {
+  if (open && currentPage) return;
   if (menuOpen === open) return;
   menuOpen = open;
   stage.classList.toggle("menu-open", open);
-  bg.setMenuOpen(open);
+  (window as any).bg?.setMenuOpen?.(open);
   if (!open) {
     for (const { node } of itemEls) node.classList.remove("hovered", "selected");
     hoveredId = null;
@@ -253,6 +359,67 @@ function updateHover(px: number, py: number): void {
   cursor.classList.toggle("hovering", hoveredId !== null);
 }
 
+function showPage(id: string): void {
+  pagesEl.style.display = "none";
+  currentPage = null;
+  document.querySelectorAll<HTMLElement>(".page").forEach((p) => p.classList.add("hidden"));
+  const page = document.getElementById(`page-${id}`);
+  if (page) {
+    page.classList.remove("hidden");
+    pagesEl.style.display = "block";
+    currentPage = id;
+  }
+  setMenuOpen(false);
+  wsSend({ type: "menu_close" });
+  logEvent(`MENU : ${id}`, "sel");
+
+  // Initialisation paresseuse des modules de page
+  if (id === "notes" && !notesMod) {
+    notesMod = createNotes(el("page-notes"), {
+      api: notesApi(),
+      onChange: () => void 0,
+    });
+    notesMod.init();
+  }
+  if (id === "scene" && !scene3dMod) {
+    scene3dMod = createScene3D(el("scene3d-viewport"), {
+      onSelect: (id: number | null) => {
+        // reflété dans les propriétés par main via updateState ; pas de DOM ici.
+      },
+      onObjectAdded: () => refreshScene3D(),
+      api: scene3dApi(),
+    });
+    scene3dMod.setApi(scene3dApi());
+    scene3dMod.init();
+    startAnchorPoll();
+  }
+  if (id === "scene") void refreshScene3D(); // charge les objets à chaque ouverture
+  if (id === "assistant" && !assistantMod) {
+    assistantMod = createAssistant(el("page-assistant"), {
+      api: assistantApi(),
+      setVoiceState: (s, extra) => setVoiceState(s, extra),
+      onReply: (t, source, action, data) => {
+        addChatAssistant(t, action);
+        if (data && data.tool_calls) renderToolCalls(data.tool_calls);
+      },
+    });
+    assistantMod.init();
+    assistantMod.refreshHistory();
+  }
+}
+
+function hidePage(): void {
+  pagesEl.style.display = "none";
+  document.querySelectorAll<HTMLElement>(".page").forEach((p) => p.classList.add("hidden"));
+  currentPage = null;
+  if (!menuOpen) {
+    const idle = el("idle-hint");
+    idle.style.opacity = "1";
+    idle.style.transform = "translate(-50%, -46%)";
+    idle.style.pointerEvents = "auto";
+  }
+}
+
 function selectHovered(): void {
   const entry = itemEls.find(({ def }) => def.id === hoveredId);
   if (!entry) {
@@ -264,30 +431,33 @@ function selectHovered(): void {
   void entry.node.offsetWidth;
   entry.node.classList.add("selected");
   window.setTimeout(() => entry.node.classList.remove("selected"), 700);
-  toast(`Sélection : ${entry.def.label} — ${entry.def.hint}`, "success");
-  logEvent(`SÉLECTION ${entry.def.label}`, "sel");
+  showPage(entry.def.id);
 }
 
 // ---------------------------------------------------------------------------
 // Diagnostic
 // ---------------------------------------------------------------------------
+const SCALE = 1.5;
 function updateMarkers(enter: number, exit: number): void {
   const pct = (v: number) => `${Math.max(0, Math.min(100, (v / SCALE) * 100))}%`;
-  el("marker-enter").style.left = pct(enter);
-  el("marker-exit").style.left = pct(exit);
-  const zone = el("gauge-zone");
-  zone.style.left = pct(enter);
-  zone.style.width = pct(Math.max(0, exit - enter));
+  const enterEl = document.getElementById("marker-enter");
+  const exitEl = document.getElementById("marker-exit");
+  const zone = document.getElementById("gauge-zone");
+  if (enterEl) enterEl.style.left = pct(enter);
+  if (exitEl) exitEl.style.left = pct(exit);
+  if (zone) { zone.style.left = pct(enter); zone.style.width = pct(Math.max(0, exit - enter)); }
 }
 
 function setState(id: string, raw: boolean, active: boolean): void {
-  const node = el(id);
+  const node = document.getElementById(id);
+  if (!node) return;
   node.classList.toggle("raw", raw);
   node.classList.toggle("active", active);
 }
 
 function setPill(id: string, kind: "ok" | "warn" | "err" | "active" | "", text?: string): void {
-  const pill = el(id);
+  const pill = document.getElementById(id);
+  if (!pill) return;
   pill.classList.remove("ok", "warn", "err", "active");
   if (kind) pill.classList.add(kind);
   if (text !== undefined) {
@@ -324,311 +494,222 @@ function updatePills(): void {
   setPill("pill-gesture", snapshot?.pinch_active || snapshot?.open_active || snapshot?.fist_active ? "active" : "", gesture);
 }
 
+// Visages
+function updateFacesPill(state: FacesState | null) {
+  const b = document.getElementById("faces-text");
+  if (!b) return;
+  if (!state) { b.textContent = "–"; setPill("pill-faces", ""); return; }
+  const known = state.faces.filter(f => f.known).length;
+  b.textContent = `${state.count} (${known} connu${known > 1 ? "es" : ""})`;
+  setPill("pill-faces", state.count > 0 ? (known > 0 ? "ok" : "warn") : "", known > 0 ? `${known} reconnu${known > 1 ? "es" : ""}` : state.count > 0 ? "détecté" : "–");
+}
+
+// Ancrage
+function updateAnchorBadge(status: string) {
+  const elBadge = document.getElementById("scene-anchor-badge");
+  const elLabel = document.getElementById("anchor-label");
+  if (!elBadge || !elLabel) return;
+  const map: Record<string, { cls: string; label: string }> = {
+    anchored: { cls: "anchored", label: "stable" },
+    uncertain: { cls: "uncertain", label: "incertain" },
+    lost: { cls: "lost", label: "perdu" },
+    searching: { cls: "searching", label: "recherche" },
+  };
+  const m = map[status] || map["searching"];
+  elBadge.className = "anchor-badge " + m.cls;
+  elLabel.textContent = "Ancrage : " + m.label;
+}
+
+function updateVuMeter(level: number): void {
+  const pct = Math.max(0, Math.min(100, level * 400));
+  vuFill.style.width = `${pct}%`;
+  vuFill.classList.toggle("active", pct > 15);
+}
+
 function applySnapshot(s: Snapshot): void {
   snapshot = s;
   const has = s.hand_present;
-  el("stat-conf").textContent = has ? `${Math.round(s.confidence * 100)} %` : "–";
-  el("stat-hand").textContent = has
-    ? `${s.handedness === "Right" ? "droite" : "gauche"} · ${s.palm_facing ? "paume" : "dos"}`
-    : "absente";
-  el("stat-infer").textContent = `${s.inference_ms.toFixed(1)} ms`;
-  el("stat-lat").textContent = `${s.latency_ms.toFixed(1)} ms`;
+  const conf = document.getElementById("stat-conf");
+  const hand = document.getElementById("stat-hand");
+  const infer = document.getElementById("stat-infer");
+  const lat = document.getElementById("stat-lat");
+  if (conf) conf.textContent = has ? `${Math.round(s.confidence * 100)} %` : "–";
+  if (hand) hand.textContent = has ? `${s.hand_count ?? 1}` : "–";
+  if (infer) infer.textContent = s.inference_ms ? `${s.inference_ms} ms` : "–";
+  if (lat) lat.textContent = s.latency_ms ? `${s.latency_ms} ms` : "–";
 
-  el("pinch-value").textContent = s.pinch_ratio.toFixed(2);
-  const fill = el("gauge-fill");
-  fill.style.width = `${Math.max(0, Math.min(100, (s.pinch_ratio / SCALE) * 100))}%`;
-  fill.classList.toggle("pinched", s.pinch_active);
-  updateMarkers(s.pinch_enter, s.pinch_exit);
-
-  el("fingers-value").textContent = `${s.finger_count}/4`;
-  fingerEls.forEach((node, i) => node.classList.toggle("on", Boolean(s.extended[i])));
-  setState("state-open", s.open_raw, s.open_active);
-  setState("state-pinch", s.pinch_raw, s.pinch_active);
-  setState("state-fist", s.fist_raw, s.fist_active);
-
-  updatePills();
-  bg.setPinch(s.pinch_active);
-
-  const px = s.pointer[0] * window.innerWidth;
-  const py = s.pointer[1] * window.innerHeight;
-  cursor.style.transform = `translate3d(${px}px, ${py}px, 0)`;
-  cursor.classList.toggle("visible", has && camStatus === "running");
-  cursor.classList.toggle("pinching", s.pinch_active);
-  updateHover(px, py);
-}
-
-// ---------------------------------------------------------------------------
-// Caméra / aperçu
-// ---------------------------------------------------------------------------
-function showPreviewError(text: string): void {
-  previewOverlay.textContent = `${text} — cliquer pour réessayer`;
-  previewWrap.classList.add("no-preview");
-}
-
-function hidePreviewError(): void {
-  previewWrap.classList.remove("no-preview");
-}
-
-function ensurePreview(): void {
-  if (previewActive || camStatus !== "running") return;
-  previewActive = true;
-  previewImg.src = `/api/camera/preview.mjpeg?t=${Date.now()}`;
-}
-
-function handleVisionStatus(msg: CameraStatus): void {
-  camStatus = msg.status;
-  if (camStatus === "running") {
-    hidePreviewError();
-    ensurePreview();
-  } else if (camStatus === "error") {
-    previewActive = false;
-    previewImg.removeAttribute("src");
-    showPreviewError(msg.error || "Caméra indisponible");
-  } else if (camStatus === "stopped") {
-    previewActive = false;
-    previewImg.removeAttribute("src");
-    showPreviewError("Caméra arrêtée");
-  }
-  updatePills();
-}
-
-previewImg.addEventListener("error", () => {
-  previewActive = false;
-  if (camStatus === "running") {
-    showPreviewError("Aperçu interrompu, nouvelle tentative…");
-    window.setTimeout(ensurePreview, 2500);
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Réglages
-// ---------------------------------------------------------------------------
-function applySettingsToForm(g: GestureSettings): void {
-  el<HTMLInputElement>("in-enter").value = g.pinch_enter_ratio.toFixed(2);
-  el<HTMLInputElement>("in-exit").value = g.pinch_exit_ratio.toFixed(2);
-  el<HTMLInputElement>("in-palm").checked = g.require_palm_facing;
-  el<HTMLInputElement>("in-flip").checked = g.flip_handedness_label;
-}
-
-async function applySettings(): Promise<void> {
-  const enter = parseFloat(el<HTMLInputElement>("in-enter").value);
-  const exit = parseFloat(el<HTMLInputElement>("in-exit").value);
-  if (!Number.isFinite(enter) || !Number.isFinite(exit)) {
-    toast("Valeurs invalides", "warn");
-    return;
-  }
-  if (enter < 0.05 || exit > 0.8 || exit <= enter) {
-    toast("Le seuil de sortie doit être supérieur au seuil d'entrée (0,05–0,80)", "warn");
-    return;
-  }
-  const btn = el<HTMLButtonElement>("btn-apply");
-  btn.disabled = true;
-  try {
-    const res = await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        gestures: {
-          pinch_enter_ratio: enter,
-          pinch_exit_ratio: exit,
-          require_palm_facing: el<HTMLInputElement>("in-palm").checked,
-          flip_handedness_label: el<HTMLInputElement>("in-flip").checked,
-        },
-      }),
+  const fingers = document.getElementById("fingers");
+  if (fingers && s.extended) {
+    FINGER_LABELS.forEach((_label, i) => {
+      const node = fingers.children[i];
+      if (node) {
+        const iEl = node.querySelector("i");
+        if (iEl) {
+          iEl.classList.toggle("on", !!s.extended[i]);
+        }
+        const span = node.querySelector("span");
+        if (span) span.classList.toggle("on", !!s.extended[i]);
+      }
     });
-    if (!res.ok) throw new Error(await res.text());
-    const data = (await res.json()) as { settings: { gestures: GestureSettings } };
-    applySettingsToForm(data.settings.gestures);
-    toast("Seuils appliqués — caméra redémarrée", "success");
-  } catch {
-    toast("Échec de l'application des seuils", "warn");
-  } finally {
-    btn.disabled = false;
   }
-}
+  const fv = document.getElementById("fingers-value");
+  if (fv) fv.textContent = `${s.extended ? s.extended.filter(Boolean).length : 0}/4`;
 
-// ---------------------------------------------------------------------------
-// Messages serveur
-// ---------------------------------------------------------------------------
-const GESTURE_LABELS: Record<string, string> = {
-  OPEN_PALM_START: "main ouverte détectée",
-  OPEN_PALM_END: "main ouverte relâchée",
-  PINCH_START: "pincement détecté",
-  PINCH_END: "pincement relâché",
-  FIST_START: "poing détecté",
-  FIST_END: "poing relâché",
-  HAND_PRESENT: "main présente",
-  HAND_LOST: "main perdue",
-};
+  setState("state-open", false, !!s.open_active);
+  setState("state-pinch", false, !!s.pinch_active);
+  setState("state-fist", false, !!s.fist_active);
+  updatePills();
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type ServerMessage = Record<string, any>;
-
-function handleGestureEvent(msg: ServerMessage): void {
-  const type = msg.event as string;
-  const label = GESTURE_LABELS[type];
-  if (!label) return;
-  let kind = "";
-  if (type === "HAND_LOST") kind = "warn";
-  else if (type.endsWith("_START")) kind = "start";
-  logEvent(label, kind);
-}
-
-function handleAppEvent(msg: ServerMessage): void {
-  const kind = msg.event as string;
-  if (kind === "MENU_OPENED") {
-    setMenuOpen(true);
-    toast("Menu ouvert — pince pour sélectionner, poing pour fermer");
-    logEvent("MENU OUVERT", "start");
-  } else if (kind === "MENU_CLOSED") {
-    setMenuOpen(false);
-    const reasons: Record<string, string> = {
-      fist: "poing",
-      hand_lost: "main retirée",
-      ui: "interface",
-      api: "api",
-      voice: "voix",
-    };
-    logEvent(`MENU FERMÉ (${reasons[msg.reason as string] ?? String(msg.reason)})`, "warn");
-    toast("Menu fermé");
-  } else if (kind === "MENU_SELECT") {
-    selectHovered();
+  // Pointeur main pour manipulation 3D (scène active uniquement)
+  if (currentPage === "scene" && scene3dMod) {
+    scene3dMod.handleHands((s as any).hands ?? []);
+    cursor.classList.toggle("pinching", !!s.pinch_active);
+  } else {
+    cursor.classList.remove("pinching");
   }
-}
 
-// ---------------------------------------------------------------------------
-// Assistant vocal (étape 2)
-// ---------------------------------------------------------------------------
-const VOICE_LABELS: Record<string, string> = {
-  off: "hors ligne",
-  starting: "démarrage…",
-  idle: "en veille",
-  listening: "je t'écoute…",
-  transcribing: "transcription…",
-  thinking: "je réfléchis…",
-  speaking: "Stanley parle",
-  error: "erreur micro",
-};
-
-const micBtn = el<HTMLButtonElement>("btn-mic");
-const chatLog = el<HTMLElement>("chat-log");
-const chatInput = el<HTMLInputElement>("chat-input");
-const chatSend = el<HTMLButtonElement>("btn-send");
-const voiceStateEl = el<HTMLElement>("voice-state");
-const voiceStateText = el<HTMLElement>("voice-state-text");
-
-let voiceState = "off";
-let pendingUserMsg: HTMLElement | null = null;
-
-function wsSend(msg: Record<string, unknown>): void {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
-}
-
-function setVoiceState(state: string, extra?: Record<string, unknown>): void {
-  voiceState = state;
-  for (const cls of ["listening", "thinking", "speaking", "error"]) {
-    voiceStateEl.classList.remove(cls);
+  // Curseur main dans le menu
+  if (menuOpen && s.pointer) {
+    const rect = stage.getBoundingClientRect();
+    const x = rect.left + s.pointer[0] * rect.width;
+    const y = rect.top + s.pointer[1] * rect.height;
+    cursor.style.left = `${x}px`;
+    cursor.style.top = `${y}px`;
+    cursor.classList.add("visible");
+    updateHover(x, y);
+    // Sélection au pincement (front montant) sur l'élément survolé
+    if (!!s.pinch_active && !wasPinching && hoveredId) {
+      selectHovered();
+    }
+  } else if (!menuOpen) {
+    cursor.classList.remove("visible");
   }
-  const label =
-    VOICE_LABELS[state] ?? state;
-  voiceStateText.textContent = extra && typeof extra.error === "string" ? `${label} — ${extra.error}` : label;
-  if (state === "listening") voiceStateEl.classList.add("listening");
-  else if (state === "thinking") voiceStateEl.classList.add("thinking");
-  else if (state === "speaking") voiceStateEl.classList.add("speaking");
-  else if (state === "error") voiceStateEl.classList.add("error");
-  micBtn.classList.toggle("rec", state === "listening");
+  wasPinching = !!s.pinch_active;
 }
 
-function scrollChat(): void {
-  chatLog.scrollTop = chatLog.scrollHeight;
-}
-
-function clearChatPlaceholder(): void {
-  chatLog.querySelector(".chat-empty")?.remove();
-}
-
-function addChatUser(text: string, pending = false): HTMLElement {
-  clearChatPlaceholder();
+// ---------------------------------------------------------------------------
+// Appels d'outils & historique (page assistant)
+// ---------------------------------------------------------------------------
+function addChatUser(text: string): void {
+  const log = document.getElementById("chat-log");
+  if (!log) return;
   const div = document.createElement("div");
-  div.className = `chat-msg user${pending ? " pending" : ""}`;
-  div.textContent = text;
-  chatLog.appendChild(div);
-  scrollChat();
-  return div;
+  div.className = "chat-msg user";
+  div.innerHTML = `<div>${escapeHtml(text)}</div><div class="meta">Vous · ${new Date().toLocaleTimeString("fr-FR")}</div>`;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
 }
 
 function addChatAssistant(text: string, meta?: string): void {
-  clearChatPlaceholder();
+  const log = document.getElementById("chat-log");
+  if (!log) return;
   const div = document.createElement("div");
   div.className = "chat-msg assistant";
-  div.textContent = text;
-  if (meta) {
-    const m = document.createElement("span");
-    m.className = "meta";
-    m.textContent = meta;
-    div.appendChild(m);
+  div.innerHTML = `<div>${escapeHtml(text)}</div>${meta ? `<div class="meta">${escapeHtml(meta)}</div>` : ""}`;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+function renderToolCalls(calls: any[]): void {
+  const tc = document.getElementById("tool-calls-page");
+  if (!tc) return;
+  tc.classList.remove("hidden");
+  tc.innerHTML = "";
+  for (const c of calls) {
+    const div = document.createElement("div");
+    div.className = "tool-call";
+    div.innerHTML = `<span class="tool-name">${escapeHtml(String(c.tool || ""))}</span><span class="${c.ok ? "tool-ok" : "tool-err"}">${c.ok ? "ok" : "échec"}</span>`;
+    tc.appendChild(div);
   }
-  chatLog.appendChild(div);
-  scrollChat();
 }
 
-function handleVoiceState(msg: ServerMessage): void {
-  setVoiceState(String(msg.state ?? "off"), msg as Record<string, unknown>);
-}
-
-function handleTranscript(msg: ServerMessage): void {
-  const text = String(msg.text ?? "").trim();
-  if (pendingUserMsg) {
-    pendingUserMsg.textContent = text || "…";
-    pendingUserMsg.classList.toggle("pending", !text);
-  } else if (text) {
-    pendingUserMsg = addChatUser(text, true);
-  }
-  scrollChat();
-}
-
-function handleAssistantReply(msg: ServerMessage): void {
-  if (pendingUserMsg) {
-    pendingUserMsg.classList.remove("pending");
-    pendingUserMsg = null;
-  }
-  const parts: string[] = [];
-  if (msg.provider) parts.push(String(msg.provider));
-  if (msg.latency_ms !== undefined && msg.latency_ms !== null) {
-    parts.push(`${Math.round(Number(msg.latency_ms))} ms`);
-  }
-  addChatAssistant(String(msg.text ?? ""), parts.join(" · "));
-  logEvent(
-    `STANLEY : ${String(msg.text ?? "").slice(0, 80)}`,
-    String(msg.source) === "voice" ? "sel" : ""
-  );
-}
-
-function sendChatText(): void {
-  const text = chatInput.value.trim();
-  if (!text) return;
-  chatInput.value = "";
-  addChatUser(text);
-  wsSend({ type: "chat_send", text });
-  setVoiceState(voiceState === "off" ? "off" : "idle");
-}
-
-function pttDown(): void {
-  if (voiceState === "listening") return;
-  wsSend({ type: "voice_ptt_down" });
-}
-
-function pttUp(): void {
-  wsSend({ type: "voice_ptt_up" });
+async function refreshHistoryPanel() {
+  const list = document.getElementById("history-list-page");
+  if (!list) return;
+  try {
+    const res = await fetch("/api/history?limit=30");
+    const data = await res.json();
+    list.innerHTML = "";
+    for (const m of (data.messages || []).reverse()) {
+      const div = document.createElement("div");
+      div.className = "history-item";
+      div.textContent = `${m.role === "user" ? "Vous" : "Stanley"} : ${m.content}`;
+      list.appendChild(div);
+    }
+  } catch { /* ignore */ }
 }
 
 // ---------------------------------------------------------------------------
-// Modale Réglages (micro / haut-parleurs)
+// API helpers
+// ---------------------------------------------------------------------------
+async function apiJson(path: string, opts: { method?: string; body?: any } = {}): Promise<any> {
+  const res = await fetch(path, {
+    method: opts.method || "GET",
+    headers: opts.body ? { "Content-Type": "application/json" } : {},
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+function notesApi(): any {
+  return {
+    list: (o: any = {}) => apiJson("/api/notes", { method: "GET", body: undefined }).then((r: any) => r.notes || []),
+    add: (content: string, folder?: string, tags?: string) => apiJson("/api/notes", { method: "POST", body: { text: content, folder, tags } }).then((r: any) => r.note || r),
+    update: (id: number, patch: any) => apiJson(`/api/notes/${id}`, { method: "PATCH", body: patch }).then((r: any) => r.note || r),
+    del: (id: number) => apiJson(`/api/notes/${id}`, { method: "DELETE" }).then((r: any) => !!r.deleted),
+    folders: () => apiJson("/api/notes").then((r: any) => r.folders || []),
+    ai: (action: string, noteId?: number, folder?: string, apply = true) => {
+      const body: any = { action, folder, apply };
+      if (noteId != null) body.note_id = noteId;
+      return apiJson("/api/notes/ai", { method: "POST", body });
+    },
+  };
+}
+
+function scene3dApi(): Scene3DApi {
+  return {
+    getState: () => apiJson("/api/scene3d/state"),
+    post: (path: string, body?: any) => apiJson(path, { method: "POST", body }),
+    patch: (path: string, body?: any) => apiJson(path, { method: "PATCH", body }),
+    del: (path: string) => apiJson(path, { method: "DELETE" }),
+  };
+}
+
+function assistantApi(): any {
+  return {
+    sendText: (text: string) => {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "chat_send", text }));
+    },
+    interrupt: () => apiJson("/api/voice/interrupt", { method: "POST" }),
+    pause: () => apiJson("/api/voice/pause", { method: "POST" }),
+    resume: () => apiJson("/api/voice/resume", { method: "POST" }),
+    history: () => apiJson("/api/history?limit=100"),
+    clearHistory: () => apiJson("/api/history", { method: "DELETE" }),
+  };
+}
+
+async function refreshScene3D() {
+  if (!scene3dMod) return;
+  try {
+    const state = await scene3dApi().getState();
+    scene3dMod.updateState(state);
+    if (state.mode) updateAnchorBadgeFromMode(state.mode);
+    updatePills();
+  } catch { /* ignore */ }
+}
+
+function updateAnchorBadgeFromMode(mode: string) {
+  // L'UI de l'ancrage est mise à jour via faces_state / endpoint anchor poll (voir handleMessage)
+}
+
+// ---------------------------------------------------------------------------
+// Réglages audio (modal existant)
 // ---------------------------------------------------------------------------
 const settingsModal = el<HTMLElement>("settings-modal");
-const selInput = el<HTMLSelectElement>("sel-input");
-const selOutput = el<HTMLSelectElement>("sel-output");
-const inVoiceAnswers = el<HTMLInputElement>("in-voice-answers");
+const selInput = el<HTMLSelectElement>("s-audio-input");
+const selOutput = el<HTMLSelectElement>("s-audio-output");
+const inVoiceAnswers = el<HTMLInputElement>("s-audio-answers");
 
 interface AudioDevice {
   index: number;
@@ -637,11 +718,7 @@ interface AudioDevice {
   default: boolean;
 }
 
-function fillDeviceSelect(
-  select: HTMLSelectElement,
-  devices: AudioDevice[],
-  current: number | null | undefined
-): void {
+function fillDeviceSelect(select: HTMLSelectElement, devices: AudioDevice[], current: number | null | undefined): void {
   select.innerHTML = "";
   const optDefault = document.createElement("option");
   optDefault.value = "sys";
@@ -658,7 +735,29 @@ function fillDeviceSelect(
 }
 
 async function openSettingsModal(): Promise<void> {
-  settingsModal.classList.add("open");
+  if (!settingsMod) {
+    const post = (path: string, body?: unknown) => apiJson(path, { method: "POST", body });
+    const del = (path: string) => apiJson(path, { method: "DELETE" });
+    settingsMod = createSettings(settingsModal, {
+      api: {
+        secretsStatus: async () => ((await apiJson("/api/settings/secrets")) as any).secrets ?? {},
+        secretsSet: (provider, value) => post("/api/settings/secrets", { provider, value }),
+        secretsDel: (provider) => del(`/api/settings/secrets/${provider}`),
+        facesStatus: () => apiJson("/api/faces/status"),
+        facesEnroll: (name, consent, samples) => post("/api/faces/enroll", { name, consent, samples }),
+        facesDel: (name) => del(`/api/faces/${encodeURIComponent(name)}`),
+        facesClear: () => post("/api/faces/clear"),
+        historyClear: async () => { const r: any = await del("/api/history"); return Number(r.cleared ?? 0); },
+        settingsGet: async () => ((await apiJson("/api/status")) as any).settings,
+        settingsPost: (body) => post("/api/settings", body),
+      },
+    });
+    settingsMod.init();
+    document.getElementById("btn-cam-restart")?.addEventListener("click", () => {
+      void post("/api/camera/restart").then(() => toast("Caméra redémarrée", "success"));
+    });
+  }
+  settingsMod.open();
   selInput.innerHTML = `<option>chargement…</option>`;
   selOutput.innerHTML = `<option>chargement…</option>`;
   try {
@@ -692,13 +791,7 @@ async function applyAudioSettings(): Promise<void> {
     const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        audio: {
-          input_device: input,
-          output_device: output,
-          voice_answers: inVoiceAnswers.checked,
-        },
-      }),
+      body: JSON.stringify({ audio: { input_device: input, output_device: output, voice_answers: inVoiceAnswers.checked } }),
     });
     if (!res.ok) throw new Error(await res.text());
     closeSettingsModal();
@@ -710,6 +803,60 @@ async function applyAudioSettings(): Promise<void> {
   }
 }
 
+function applySettingsToForm(gs: GestureSettings): void {
+  const enter = document.getElementById("in-enter") as HTMLInputElement | null;
+  const exit = document.getElementById("in-exit") as HTMLInputElement | null;
+  const palm = document.getElementById("in-palm") as HTMLInputElement | null;
+  const flip = document.getElementById("in-flip") as HTMLInputElement | null;
+  if (enter) enter.value = String(gs.pinch_enter_ratio ?? "");
+  if (exit) exit.value = String(gs.pinch_exit_ratio ?? "");
+  if (palm) palm.checked = !!gs.require_palm_facing;
+  if (flip) flip.checked = !!gs.flip_handedness_label;
+  updateMarkers(gs.pinch_enter_ratio ?? 0, gs.pinch_exit_ratio ?? 0);
+}
+
+function handleVisionStatus(cs: CameraStatus): void {
+  camStatus = cs.status || "unknown";
+  // Aperçu : branche le flux MJPEG quand la caméra tourne, le coupe sinon
+  if (camStatus === "running" && !previewActive) {
+    previewImg.src = `/api/camera/preview.mjpeg?t=${Date.now()}`;
+    previewActive = true;
+  } else if (camStatus !== "running" && previewActive) {
+    previewImg.removeAttribute("src");
+    previewActive = false;
+  }
+  previewWrap.classList.toggle("no-preview", !previewActive);
+  const t = document.getElementById("cam-text");
+  if (t) t.textContent = cs.status || "–";
+  setPill("pill-cam", camStatus === "running" ? "ok" : cs.status === "error" ? "err" : "warn", cs.status || "–");
+}
+
+function applyAgentStatus(ag: AgentStatus): void {
+  const st = document.getElementById("agent-state-text");
+  if (st) st.textContent = ag.emergency ? "ARRÊT D'URGENCE" : "actif";
+  const led = document.getElementById("agent-led-text");
+  if (led && ag.led) led.textContent = `LED ${ag.led.actual} (${ag.led.reason})`;
+  void refreshVisualMemory();
+}
+
+async function refreshVisualMemory(): Promise<void> {
+  try {
+    const res = await fetch("/api/memory/visual?limit=200");
+    const data = await res.json();
+    const ul = document.getElementById("visual-memory-list");
+    if (!ul) return;
+    ul.innerHTML = "";
+    const count = data.objects?.length ?? 0;
+    if (count === 0) { ul.innerHTML = "<li>Aucun objet mémorisé.</li>"; return; }
+    const li = document.createElement("li");
+    li.textContent = `${count} objet(s) mémorisé(s)`;
+    ul.appendChild(li);
+  } catch { /* ignore */ }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket handlers
+// ---------------------------------------------------------------------------
 function handleHello(msg: ServerMessage): void {
   const status = msg.status as StatusPayload;
   applySettingsToForm(status.settings.gestures);
@@ -723,8 +870,58 @@ function handleHello(msg: ServerMessage): void {
     inVoiceAnswers.checked = status.settings.audio.voice_answers;
   }
   if (status.voice) {
-    setVoiceState(String((status.voice as Record<string, unknown>).state ?? "off"), status.voice as Record<string, unknown>);
+    setVoiceState(String((status.voice as any).state ?? "off"), status.voice as any);
   }
+  if (status.vision_active) {
+    const va = status.vision_active as { mode?: string; camera_position?: { pan: number; tilt: number; zoom: number } };
+    if (va.mode) camModeSelect.value = va.mode;
+    if (va.camera_position) {
+      camPosText.textContent = `Pan: ${va.camera_position.pan.toFixed(0)}° | Tilt: ${va.camera_position.tilt.toFixed(0)}°`;
+    }
+  }
+  if (status.agent) applyAgentStatus(status.agent);
+  // Nouveaux : visages, scène, génération
+  if (status.faces) updateFacesPill(status.faces.snapshot || status.faces);
+  if (status.scene3d) {
+    const b = document.getElementById("pill-anchor");
+    if (b) b.textContent = `${status.scene3d.count ?? 0} obj`;
+  }
+  if (status.generation) {
+    // disponible / non disponible affiché dans les réglages si besoin
+  }
+  void refreshVisualMemory();
+}
+
+function setVoiceState(state: string, extra?: any): void {
+  voiceState = state;
+  const vs = document.getElementById("voice-state");
+  const vt = document.getElementById("voice-state-text");
+  const vsPage = document.getElementById("voice-state-page");
+  const vtPage = document.getElementById("voice-state-text-page");
+  const dot = document.querySelector(".vs-dot");
+  const dotPage = document.querySelector("#voice-state-page .vs-dot");
+  const cls = { off: "", idle: "", listening: "listening", thinking: "thinking", speaking: "speaking", error: "error" }[state] || "";
+  const labels: Record<string, string> = {
+    off: "hors ligne", idle: "inactif", listening: "écoute", thinking: "réflexion",
+    speaking: "parle", error: "erreur",
+  };
+  const label = labels[state] || state;
+  function apply(el: HTMLElement | null, pageEl: HTMLElement | null, d: Element | null, dp: Element | null) {
+    if (el) { el.className = "voice-state" + (cls ? " " + cls : ""); el.classList.toggle("listening", state === "listening"); el.classList.toggle("thinking", state === "thinking"); el.classList.toggle("speaking", state === "speaking"); el.classList.toggle("error", state === "error"); }
+    if (vt) vt.textContent = label;
+    if (vsPage) { vsPage.className = "voice-state" + (cls ? " " + cls : ""); vsPage.classList.toggle("listening", state === "listening"); vsPage.classList.toggle("thinking", state === "thinking"); vsPage.classList.toggle("speaking", state === "speaking"); vsPage.classList.toggle("error", state === "error"); }
+    if (vtPage) vtPage.textContent = label;
+    if (d) { d.className = "vs-dot" + (cls ? " " + cls : ""); }
+    if (dp) { dp.className = "vs-dot" + (cls ? " " + cls : ""); }
+    // pause
+    const paused = (extra as any)?.paused;
+    const pb = document.getElementById("btn-pause-page");
+    const rb = document.getElementById("btn-resume-page");
+    if (pb) pb.style.display = paused ? "none" : "inline-block";
+    if (rb) rb.style.display = paused ? "inline-block" : "none";
+  }
+  apply(vs, vsPage, dot, dotPage);
+  updatePills();
 }
 
 function handleMessage(msg: ServerMessage): void {
@@ -745,7 +942,7 @@ function handleMessage(msg: ServerMessage): void {
       handleAppEvent(msg);
       break;
     case "voice_state":
-      handleVoiceState(msg);
+      setVoiceState(String((msg as any).state ?? "off"), msg as any);
       break;
     case "assistant_transcript":
       handleTranscript(msg);
@@ -753,12 +950,120 @@ function handleMessage(msg: ServerMessage): void {
     case "assistant_reply":
       handleAssistantReply(msg);
       break;
+    case "vision_description":
+      visionDesc.textContent = String(msg.text ?? "");
+      visionDesc.classList.add("has-content");
+      logEvent(`VISION : ${String(msg.text ?? "").slice(0, 80)}`);
+      break;
     case "settings_updated":
       applySettingsToForm((msg.settings as { gestures: GestureSettings }).gestures);
+      break;
+    case "emergency_stop":
+      agentEmergency = Boolean(msg.active);
+      if (agentEmergency) {
+        camModeSelect.value = "off";
+        visionActiveCheckbox.checked = false;
+        logEvent("ARRÊT D'URGENCE ACTIF");
+        toast("Arrêt d'urgence : agent coupé", "warn");
+      }
+      void refreshVisualMemory();
+      break;
+    case "proactive_speech":
+      addChatAssistant(String(msg.text ?? ""), "remarque spontanée");
+      logEvent(`STANLEY (spontané) : ${String(msg.text ?? "").slice(0, 80)}`);
+      break;
+    case "proactive_observation":
+      if (msg.scene && typeof msg.scene === "object") {
+        const scene = msg.scene as { description?: string };
+        if (scene.description) {
+          visionDesc.textContent = scene.description;
+          visionDesc.classList.add("has-content");
+        }
+      }
+      break;
+    case "proactive_decision":
+      logEvent(`AGENT : ${String(msg.action ?? "")} ${msg.moved ? "→ mouvement" : "→ immobile"} ${String(msg.reason ?? "").slice(0, 50)}`);
+      break;
+    case "proactive_error":
+      logEvent(`AGENT erreur : ${String(msg.error ?? "").slice(0, 60)}`);
+      break;
+    case "agent_tool":
+      logEvent(`OUTIL ${String(msg.tool ?? "")} : ${msg.ok ? "ok" : "échec"} (${Math.round(Number(msg.duration_ms ?? 0))} ms)`);
+      break;
+    case "visual_memory_updated":
+      void refreshVisualMemory();
+      break;
+    case "camera_state":
+      if (msg.position && typeof msg.position === "object") {
+        const p = msg.position as { pan: number; tilt: number; zoom: number };
+        camPosText.textContent = `Pan: ${p.pan.toFixed(0)}° | Tilt: ${p.tilt.toFixed(0)}°`;
+      }
+      break;
+    // ---------- Nouveaux types ----------
+    case "faces_state":
+      updateFacesPill(msg as unknown as FacesState);
+      break;
+    case "faces_updated":
+      updateFacesPill(msg.snapshot || msg);
+      if (settingsMod) settingsMod.refreshFaces?.();
+      break;
+    case "scenes_updated":
+      if (settingsMod) settingsMod.refreshFaces?.();
+      if (scene3dMod) refreshScene3D();
+      break;
+    case "secrets_updated":
+      if (settingsMod) settingsMod.refreshSecrets?.();
+      break;
+    case "gaze_result":
+      logEvent(`REGARDE-MOI : ${msg.ok ? "trouvé" : "non trouvé"} (${msg.reason ?? ""})`);
+      toast(msg.ok ? "Je te vois." : "Visage non trouvé.", msg.ok ? "success" : "warn");
+      break;
+    case "notes_updated":
+      if (notesMod) notesMod.refresh?.();
+      break;
+    case "scene3d_updated":
+      if (scene3dMod) scene3dMod.updateState(msg as any);
+      if (currentPage === "scene") {
+        if (msg.anchor_status) updateAnchorBadge(msg.anchor_status);
+        if (msg.mode && scene3dMod) {
+          // Le backend peut avoir changé le mode (voix) : répercuter dans Three.js.
+          scene3dMod.setMode(msg.mode);
+        }
+      }
       break;
     default:
       break;
   }
+}
+
+function handleGestureEvent(msg: ServerMessage): void {
+  logEvent(`GESTE : ${String(msg.gesture ?? "")}`);
+}
+
+function handleAppEvent(msg: ServerMessage): void {
+  logEvent(`ÉVÉNEMENT : ${String(msg.event ?? "")}`);
+  if (typeof msg.menu_open === "boolean") {
+    setMenuOpen(msg.menu_open);
+  }
+}
+
+function handleTranscript(msg: ServerMessage): void {
+  const t = String(msg.text ?? "");
+  const tr = document.getElementById("transcript") as HTMLElement | null;
+  if (tr) tr.textContent = t;
+}
+
+function handleAssistantReply(msg: ServerMessage): void {
+  const text = String(msg.text ?? "");
+  const source = String(msg.source ?? "");
+  const action = String(msg.action ?? "");
+  const data = msg.data || {};
+  addChatAssistant(text, source);
+  if (data.tool_calls) renderToolCalls(data.tool_calls);
+  if (action === "scene_loaded" || action === "scene_saved" || action === "scene_new") {
+    void refreshScene3D();
+  }
+  logEvent(`STANLEY : ${text.slice(0, 80)}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -778,7 +1083,18 @@ function setConn(ok: boolean): void {
 function connect(): void {
   const socket = new WebSocket(`ws://${window.location.host}/ws`);
   ws = socket;
-  socket.onopen = () => setConn(true);
+  socket.onopen = () => {
+    setConn(true);
+    if (vuTimer) window.clearInterval(vuTimer);
+    vuTimer = window.setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetch("/api/audio/level");
+        const data = (await res.json()) as { mic_level?: number };
+        if (data.mic_level !== undefined) updateVuMeter(data.mic_level);
+      } catch { /* ignore silencieux */ }
+    }, 200);
+  };
   socket.onmessage = (ev: MessageEvent<string>) => {
     try {
       handleMessage(JSON.parse(ev.data) as ServerMessage);
@@ -788,29 +1104,59 @@ function connect(): void {
   };
   socket.onclose = () => {
     setConn(false);
+    window.clearInterval(vuTimer);
     window.setTimeout(connect, 1500);
   };
   socket.onerror = () => socket.close();
 }
 
 // ---------------------------------------------------------------------------
-// Démarrage
+// Envoi chat / PTT
 // ---------------------------------------------------------------------------
-const bg = initBackground(el<HTMLCanvasElement>("bg"));
-buildMenu();
-renderFingers();
-layoutMenu();
-tickClock();
-window.setInterval(tickClock, 1000);
-window.addEventListener("resize", layoutMenu);
+const chatInput = el<HTMLInputElement>("chat-input");
+const chatSend = el<HTMLButtonElement>("btn-send");
+const micBtn = el<HTMLButtonElement>("btn-mic");
 
-el("btn-apply").addEventListener("click", () => void applySettings());
-previewWrap.addEventListener("click", () => {
-  void fetch("/api/camera/restart", { method: "POST" });
-  toast("Redémarrage de la caméra…");
-});
+function sendChatText(): void {
+  const text = chatInput.value.trim();
+  if (!text) return;
+  chatInput.value = "";
+  addChatUser(text);
+  wsSend({ type: "chat_send", text });
+  setVoiceState(voiceState === "off" ? "off" : "idle");
+}
 
-// --- Assistant vocal : Espace = push-to-talk, bouton micro, champ texte ---
+function wsSend(obj: any): void {
+  const { type, ...data } = obj;
+  const routes: Record<string, [string, unknown]> = {
+    settings: ["/api/settings", data],
+    agent_settings: ["/api/settings", { agent: data }],
+    agent_resume: ["/api/agent/resume", {}],
+    camera_home: ["/api/camera/ptz/home", {}],
+    camera_mode: ["/api/camera/ptz/mode", data],
+  };
+  const route = routes[type];
+  if (route) {
+    void fetch(route[0], { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(route[1]) })
+      .then((r) => { if (!r.ok) toast("Action refusée par le serveur", "warn"); })
+      .catch(() => toast("Serveur injoignable", "warn"));
+    return;
+  }
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function pttDown(): void {
+  if (voiceState === "listening") return;
+  wsSend({ type: "voice_ptt_down" });
+}
+
+function pttUp(): void {
+  wsSend({ type: "voice_ptt_up" });
+}
+
+// ---------------------------------------------------------------------------
+// Clavier & souris
+// ---------------------------------------------------------------------------
 function isTypingTarget(target: EventTarget | null): boolean {
   return (
     target instanceof HTMLInputElement ||
@@ -820,9 +1166,17 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 window.addEventListener("keydown", (ev: KeyboardEvent) => {
-  if (ev.key === "Escape" && ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "menu_close" }));
-    return;
+  if (ev.key === "Escape") {
+    if (currentPage && ws && ws.readyState === WebSocket.OPEN) {
+      ev.preventDefault();
+      hidePage();
+      toast("Fermé", "info");
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "menu_close" }));
+      return;
+    }
   }
   if (ev.code === "Space" && !ev.repeat && !isTypingTarget(ev.target)) {
     ev.preventDefault();
@@ -858,13 +1212,212 @@ document.querySelectorAll<HTMLSpanElement>(".chat-hints span").forEach((hint) =>
   });
 });
 
-// Modale Réglages
-el("btn-settings").addEventListener("click", () => void openSettingsModal());
+// ---------------------------------------------------------------------------
+// Boutons menu / page
+// ---------------------------------------------------------------------------
+el("btn-apply").addEventListener("click", () => {
+  const enter = el<HTMLInputElement>("in-enter");
+  const exit = el<HTMLInputElement>("in-exit");
+  const palm = el<HTMLInputElement>("in-palm");
+  const flip = el<HTMLInputElement>("in-flip");
+  wsSend({
+    type: "settings",
+    gestures: {
+      pinch_enter_ratio: parseFloat(enter.value) || 0.28,
+      pinch_exit_ratio: Math.max(parseFloat(exit.value) || 0.38, (parseFloat(enter.value) || 0.28) + 0.05),
+      require_palm_facing: palm.checked,
+      flip_handedness_label: flip.checked,
+    },
+  });
+  toast("Seuils envoyés", "success");
+});
+previewImg.addEventListener("error", () => {
+  previewActive = false;
+  previewWrap.classList.add("no-preview");
+});
+previewWrap.addEventListener("click", () => {
+  void fetch("/api/camera/restart", { method: "POST" });
+  toast("Redémarrage de la caméra…");
+});
+
+// ---------------------------------------------------------------------------
+// Réglages audio modal
+// ---------------------------------------------------------------------------
+// Onglets de la fenêtre Réglages
+document.querySelectorAll<HTMLElement>(".settings-tabs .tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    document.querySelectorAll<HTMLElement>(".settings-tabs .tab, .tab-panel").forEach((node) => {
+      node.classList.toggle("active", node.dataset.tab === tab.dataset.tab);
+    });
+  });
+});
+el("btn-settings").addEventListener("click", openSettingsModal);
 el("btn-settings-close").addEventListener("click", closeSettingsModal);
 el("btn-settings-cancel").addEventListener("click", closeSettingsModal);
-el("btn-settings-apply").addEventListener("click", () => void applyAudioSettings());
-settingsModal.addEventListener("click", (ev) => {
-  if (ev.target === settingsModal) closeSettingsModal();
+el("btn-settings-apply").addEventListener("click", applyAudioSettings);
+document.getElementById("btn-audio-settings-page")?.addEventListener("click", openSettingsModal);
+settingsModal.addEventListener("click", (e) => { if ((e as MouseEvent).target === settingsModal) closeSettingsModal(); });
+
+// ---------------------------------------------------------------------------
+// Caméra
+// ---------------------------------------------------------------------------
+camHomeBtn.addEventListener("click", () => {
+  wsSend({ type: "camera_home" });
+  toast("Recentrage caméra", "info");
 });
+camModeSelect.addEventListener("change", () => {
+  wsSend({ type: "camera_mode", mode: camModeSelect.value });
+});
+
+// ---------------------------------------------------------------------------
+// Agent
+// ---------------------------------------------------------------------------
+agentApplyBtn.addEventListener("click", () => {
+  wsSend({
+    type: "agent_settings",
+    enabled: agentEnabledCb.checked,
+    observation_enabled: agentObservationCb.checked,
+    spontaneous_enabled: agentSpontaneousCb.checked,
+    exploration_enabled: agentExplorationCb.checked,
+    visual_memory_enabled: agentMemoryCb.checked,
+  });
+  toast("Réglages agent appliqués", "success");
+});
+emergencyBtn.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/agent/emergency-stop", { method: "POST" });
+    if (!res.ok) throw new Error(String(res.status));
+  } catch {
+    toast("ÉCHEC de l'arrêt d'urgence : ferme Stanley", "warn");
+  }
+});
+agentResumeBtn.addEventListener("click", () => {
+  wsSend({ type: "agent_resume" });
+  toast("Agent repris", "info");
+});
+memoryClearBtn.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/memory/visual/clear", { method: "POST" });
+    if (res.ok) toast("Mémoire visuelle effacée", "success");
+  } catch { toast("Échec effacement mémoire", "warn"); }
+});
+
+// ---------------------------------------------------------------------------
+// Pages : boutons retour
+// ---------------------------------------------------------------------------
+el("btn-back-assistant").addEventListener("click", hidePage);
+el("btn-back-notes").addEventListener("click", hidePage);
+el("btn-back-scene").addEventListener("click", hidePage);
+document.getElementById("btn-back-settings")?.addEventListener("click", hidePage);
+
+// ---------------------------------------------------------------------------
+// Scène 3D : contrôles toolbar
+// ---------------------------------------------------------------------------
+function bindScene3DToolbar() {
+  const viewport = el("scene3d-viewport");
+  const modeBtns = document.querySelectorAll<HTMLElement>(".mode-btn");
+  for (const b of modeBtns) {
+    b.addEventListener("click", async () => {
+      const mode = b.dataset.mode;
+      if (!mode) return;
+      for (const x of modeBtns) x.classList.remove("active");
+      b.classList.add("active");
+      try {
+        await scene3dApi().post("/api/scene3d/mode", { mode });
+        if (scene3dMod) scene3dMod.setMode(mode);
+      } catch (e) { toast("Échec changement de mode", "warn"); }
+    });
+  }
+  const primBtns = document.querySelectorAll<HTMLElement>(".prim-btn");
+  for (const b of primBtns) {
+    b.addEventListener("click", async () => {
+      const kind = b.dataset.kind;
+      if (!kind || !scene3dMod) return;
+      try {
+        await scene3dMod.addPrimitive(kind);
+      } catch (e) { toast("Échec création primitive", "warn"); }
+    });
+  }
+  el("btn-scene-undo").addEventListener("click", async () => {
+    if (!scene3dMod) return;
+    try { await scene3dMod.undoRedo("undo"); } catch { toast("Rien à annuler", "warn"); }
+  });
+  el("btn-scene-redo").addEventListener("click", async () => {
+    if (!scene3dMod) return;
+    try { await scene3dMod.undoRedo("redo"); } catch { toast("Rien à rétablir", "warn"); }
+  });
+  el("btn-scene-save").addEventListener("click", async () => {
+    if (!scene3dMod) return;
+    const name = prompt("Nom de la scène :");
+    try { await scene3dMod.saveScene(name || undefined); toast("Scène sauvegardée", "success"); } catch { toast("Échec sauvegarde", "warn"); }
+  });
+  el("btn-scene-load").addEventListener("click", async () => {
+    if (!scene3dMod) return;
+    const name = prompt("Nom de la scène à charger :");
+    if (!name) return;
+    try { await scene3dMod.loadScene(name); toast("Scène chargée", "success"); } catch { toast("Échec chargement", "warn"); }
+  });
+  el("btn-scene-new").addEventListener("click", async () => {
+    if (!scene3dMod) return;
+    try { await scene3dMod.saveScene("scene"); await scene3dMod.loadScene("scene"); toast("Nouvelle scène", "success"); } catch { toast("Échec", "warn"); }
+  });
+  el("btn-scene-import").addEventListener("click", () => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".glb,.gltf,.obj";
+    input.onchange = async (ev: any) => {
+      const file = ev.target.files?.[0];
+      if (!file || !scene3dMod) return;
+      try { await scene3dMod.importFile(file); toast("Modèle importé", "success"); } catch { toast("Échec import", "warn"); }
+    };
+    input.click();
+  });
+  el("btn-scene-export").addEventListener("click", () => {
+    if (!scene3dMod) return;
+    scene3dMod.exportGLB();
+  });
+}
+
+// Bouton delete sélection (ajouté dynamiquement si présent)
+// Liaison au clavier Suppr dans la scène
+window.addEventListener("keydown", (ev) => {
+  if (currentPage === "scene" && scene3dMod && (ev.key === "Delete" || ev.key === "Backspace")) {
+    ev.preventDefault();
+    scene3dMod.deleteSelected?.();
+  }
+});
+
+bindScene3DToolbar();
+
+// ---------------------------------------------------------------------------
+// Ancrage AR CAM : polling
+// ---------------------------------------------------------------------------
+let anchorTimer: number | undefined;
+function startAnchorPoll() {
+  if (anchorTimer) return;
+  anchorTimer = window.setInterval(async () => {
+    if (currentPage !== "scene") return;
+    try {
+      const obs = await apiJson("/api/scene3d/anchor");
+      if (scene3dMod) scene3dMod.setAnchor(obs.status || "searching", obs);
+      updateAnchorBadge(obs.status || "searching");
+    } catch { /* ignore */ }
+  }, 1000);
+}
+function stopAnchorPoll() {
+  if (anchorTimer) { window.clearInterval(anchorTimer); anchorTimer = undefined; }
+}
+
+// ---------------------------------------------------------------------------
+// Démarrage
+// ---------------------------------------------------------------------------
+const bg = initBackground(el<HTMLCanvasElement>("bg"));
+(window as any).bg = bg;
+buildMenu();
+renderFingers();
+layoutMenu();
+tickClock();
+window.setInterval(tickClock, 1000);
+window.addEventListener("resize", layoutMenu);
 
 connect();

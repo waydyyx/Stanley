@@ -21,7 +21,10 @@
           <div class="pill" id="pill-fps"><i></i><span>IPS</span><b id="fps-text">–</b></div>
           <div class="pill" id="pill-hand"><i></i><span>Main</span><b id="hand-text">absente</b></div>
           <div class="pill" id="pill-gesture"><i></i><span>Geste</span><b id="gesture-text">aucun</b></div>
+          <div class="pill" id="pill-faces"><i></i><span>Visages</span><b id="faces-text">–</b></div>
+          <div class="pill" id="pill-anchor"><i></i><span>Ancrage</span><b id="anchor-text">–</b></div>
         </div>
+        <button id="btn-emergency" title="Arrêt d'urgence : coupe mouvements, observations et remarques" style="background:#b3202a;color:#fff;border:1px solid #ff5b66;border-radius:8px;padding:6px 10px;font-weight:700;cursor:pointer;white-space:nowrap;">■ ARRÊT D'URGENCE</button>
         <div class="clock">
           <div id="clock-time">--:--:--</div>
           <div id="clock-date" class="muted"></div>
@@ -50,6 +53,158 @@
             <div class="cursor-dot"></div>
           </div>
           <div class="toast" id="toast"></div>
+
+          <!-- Pages des menus (affichées quand on sélectionne un item) -->
+          <div id="pages" class="pages">
+
+            <!-- ============ ASSISTANT ============ -->
+            <section id="page-assistant" class="page hidden">
+              <button class="page-back" id="btn-back-assistant">← Retour</button>
+              <div class="page-title">Assistant vocal</div>
+              <div class="block voice-block assistant-page">
+                <div class="voice-state-row">
+                  <div class="voice-state" id="voice-state-page">
+                    <i class="vs-dot"></i><span id="voice-state-text-page">hors ligne</span>
+                  </div>
+                  <div class="voice-controls">
+                    <button id="btn-interrupt-page" class="ghost" title="Interrompre la parole">⏹ Interrompre</button>
+                    <button id="btn-pause-page" class="ghost" title="Mettre l'écoute en pause">⏸ Pause</button>
+                    <button id="btn-resume-page" class="ghost" title="Reprendre l'écoute">▶ Reprendre</button>
+                    <button id="btn-mic-page" class="mic-btn" title="Maintenir pour parler (ou touche Espace)">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="chat-log" id="chat-log-page"></div>
+                <div id="history-panel-page" class="history-panel hidden">
+                  <div class="history-head">
+                    <span>Historique</span>
+                    <button id="btn-history-clear-page" class="ghost small">Effacer</button>
+                  </div>
+                  <div id="history-list-page"></div>
+                </div>
+                <div class="chat-input-row">
+                  <input type="text" id="chat-input-page" placeholder="Écrire à Stanley…" autocomplete="off" />
+                  <button id="btn-send-page">Envoyer</button>
+                </div>
+                <div class="chat-hints">
+                  <span>« quelle heure »</span><span>« prends une note… »</span><span>« mes notes »</span><span>« regarde-moi »</span><span>« crée un cube »</span><span>« annule »</span>
+                </div>
+                <div id="tool-calls-page" class="tool-calls hidden"></div>
+              </div>
+            </section>
+
+            <!-- ============ NOTES ============ -->
+            <section id="page-notes" class="page hidden">
+              <button class="page-back" id="btn-back-notes">← Retour</button>
+              <div class="page-title">Notes</div>
+              <div class="notes-page">
+                <div class="notes-toolbar">
+                  <div class="notes-search">
+                    <input type="text" id="notes-search" placeholder="Rechercher dans les notes…" autocomplete="off" />
+                    <button id="btn-notes-clear-search" class="ghost small">✕</button>
+                  </div>
+                  <select id="notes-folder">
+                    <option value="*">Tous les dossiers</option>
+                  </select>
+                  <label class="check"><input type="checkbox" id="notes-favorite" /> Favoris</label>
+                  <button id="btn-notes-add" class="primary">+ Nouvelle note</button>
+                </div>
+                <div class="notes-split">
+                  <div class="notes-list-wrap">
+                    <div id="notes-list" class="notes-list"></div>
+                    <div id="notes-empty" class="notes-empty hidden">Aucune note. Dis « prends une note… » à Stanley.</div>
+                  </div>
+                  <div class="notes-editor-wrap">
+                    <div class="notes-editor">
+                      <div class="editor-head">
+                        <input type="text" id="note-title" placeholder="Titre" />
+                        <div class="editor-actions">
+                          <button id="btn-notes-save" class="primary hidden">Enregistrer</button>
+                          <button id="btn-notes-delete" class="ghost danger hidden">Supprimer</button>
+                          <button id="btn-notes-cancel" class="ghost hidden">Annuler</button>
+                        </div>
+                      </div>
+                      <textarea id="note-content" placeholder="Écrire une note…"></textarea>
+                      <div class="note-meta" id="note-meta"></div>
+                      <div class="notes-ai">
+                        <div class="block-head"><span>IA sur cette note</span></div>
+                        <div class="ai-btns">
+                          <button class="ai-btn" data-action="summarize">Résumer</button>
+                          <button class="ai-btn" data-action="rephrase">Reformuler</button>
+                          <button class="ai-btn" data-action="correct">Corriger</button>
+                          <button class="ai-btn" data-action="tasks">Extraire tâches</button>
+                          <button class="ai-btn" data-action="organize">Organiser</button>
+                        </div>
+                        <div id="notes-ai-result" class="ai-result"></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div id="notes-toast" class="notes-toast"></div>
+              </div>
+            </section>
+
+            <!-- ============ SCÈNE 3D ============ -->
+            <section id="page-scene" class="page hidden">
+              <button class="page-back" id="btn-back-scene">← Retour</button>
+              <div class="page-title">Scène 3D</div>
+              <div class="scene3d-page">
+                <div class="scene3d-toolbar">
+                  <div class="mode-group">
+                    <span class="toolbar-label">Mode</span>
+                    <button class="mode-btn" data-mode="lab">LAB</button>
+                    <button class="mode-btn" data-mode="ar_cam">AR CAM</button>
+                    <button class="mode-btn" data-mode="ar_screen">AR SCREEN</button>
+                  </div>
+                  <div class="prim-group">
+                    <span class="toolbar-label">Ajouter</span>
+                    <button class="prim-btn" data-kind="box">Cube</button>
+                    <button class="prim-btn" data-kind="sphere">Sphère</button>
+                    <button class="prim-btn" data-kind="cylinder">Cylindre</button>
+                    <button class="prim-btn" data-kind="cone">Cône</button>
+                    <button class="prim-btn" data-kind="plane">Plan</button>
+                    <button class="prim-btn" data-kind="torus">Tore</button>
+                  </div>
+                  <div class="action-group">
+                    <button id="btn-scene-undo" class="ghost">↩ Annuler</button>
+                    <button id="btn-scene-redo" class="ghost">↪ Rétablir</button>
+                    <button id="btn-scene-save" class="ghost">💾 Sauvegarder</button>
+                    <button id="btn-scene-load" class="ghost">📂 Charger</button>
+                    <button id="btn-scene-new" class="ghost">🆕 Nouvelle</button>
+                    <button id="btn-scene-import" class="ghost">⬆ Import GLB/OBJ</button>
+                    <button id="btn-scene-export" class="ghost">⬇ Export GLB</button>
+                  </div>
+                  <div class="anchor-badge" id="scene-anchor-badge" title="Ancrage ArUco">
+                    <span class="anchor-dot"></span><span id="anchor-label">Ancrage : –</span>
+                  </div>
+                </div>
+                <div class="scene3d-split">
+                  <div class="scene3d-left">
+                    <div class="block-head"><span>Hiérarchie</span></div>
+                    <div id="scene-hierarchy" class="scene-hierarchy"></div>
+                    <div class="block-head" style="margin-top:10px;"><span>Bibliothèque</span></div>
+                    <div id="scene-library-list" class="scene-library"></div>
+                  </div>
+                  <div class="scene3d-center">
+                    <div id="scene3d-viewport" class="scene3d-viewport">
+                      <div id="scene3d-loading" class="scene3d-loading">Chargement de l'éditeur 3D…</div>
+                    </div>
+                    <div id="scene3d-hints" class="scene3d-hints">
+                      Pincement : sélectionner · Main ouverte : déplacer · Pouce/index écarté : redimensionner
+                    </div>
+                  </div>
+                  <div class="scene3d-right">
+                    <div class="block-head"><span>Propriétés</span></div>
+                    <div id="scene-properties" class="scene-properties">
+                      <div class="prop-empty">Aucun objet sélectionné.</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+          </div>
         </section>
 
         <aside class="panel">
@@ -64,15 +219,13 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
               </button>
             </div>
-            <div class="chat-log" id="chat-log">
-              <div class="chat-empty">Maintiens <kbd>Espace</kbd> ou le bouton micro, puis parle.<br />Ou dis « <b>Stanley</b> » quand le mot de réveil est actif.</div>
-            </div>
+            <div class="chat-log" id="chat-log"></div>
             <div class="chat-input-row">
               <input type="text" id="chat-input" placeholder="Écrire à Stanley…" autocomplete="off" />
               <button id="btn-send">Envoyer</button>
             </div>
             <div class="chat-hints">
-              <span>« quelle heure »</span><span>« prends une note… »</span><span>« mes notes »</span><span>« ouvre le menu »</span>
+              <span>« quelle heure »</span><span>« prends une note… »</span><span>« mes notes »</span><span>« ouvre le menu »</span><span>« qu'est-ce que tu vois »</span>
             </div>
           </div>
 
@@ -128,12 +281,74 @@
             <div class="block-head"><span>Journal des gestes</span></div>
             <ul id="event-log"></ul>
           </div>
+
+          <div class="block">
+            <div class="block-head"><span>Niveau micro</span></div>
+            <div class="vu-meter">
+              <div class="vu-fill" id="vu-fill"></div>
+            </div>
+            <div class="vu-scale"><span>silence</span><span>parlé</span></div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span>Vision active</span></div>
+            <label class="modal-field check">
+              <input type="checkbox" id="in-vision-active" />
+              <span>Stanley regarde autour de lui et décrit ce qu'il voit</span>
+            </label>
+            <div id="vision-desc" class="vision-desc">—</div>
+            <div class="modal-note">
+              Analyse l'image de la caméra avec un modèle local (Ollama). Aucune image n'est enregistrée.
+            </div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span>Contrôle caméra (Emeet PIXY)</span></div>
+            <div class="tuning-grid">
+              <label>Mode <select id="cam-mode">
+                <option value="off">Arrêté</option>
+                <option value="follow">Suivi (te garde centré)</option>
+                <option value="autonomous">Autonome (regarde autour)</option>
+              </select></label>
+              <button id="cam-home" style="grid-column: span 2;">🏠 Recentrer</button>
+            </div>
+            <div id="cam-pos-text" style="font-size: 10px; color: var(--muted); margin-top: 4px;">Pan: 0° | Tilt: 0°</div>
+            <div class="modal-note" style="font-size: 10px;">
+              En mode autonome, l'exploration est décidée par l'IA (pas de balayage fixe) selon les réglages agent.<br />
+              En mode suivi, la caméra te garde centrée automatiquement.
+            </div>
+          </div>
+
+          <div class="block" id="agent-block">
+            <div class="block-head"><span>Agent incarné &amp; confidentialité</span></div>
+            <div id="agent-state-text" class="modal-note" style="font-size: 10px;">État : —</div>
+            <div id="agent-led-text" class="modal-note" style="font-size: 10px;">LED : —</div>
+            <div class="tuning-grid">
+              <label class="check" style="grid-column: span 2;"><input type="checkbox" id="in-agent-enabled" /> Agent outillé activé</label>
+              <label class="check" style="grid-column: span 2;"><input type="checkbox" id="in-agent-observation" /> Observation intelligente</label>
+              <label class="check" style="grid-column: span 2;"><input type="checkbox" id="in-agent-spontaneous" /> Remarques spontanées</label>
+              <label class="check" style="grid-column: span 2;"><input type="checkbox" id="in-agent-exploration" /> Exploration autonome (décidée par l'IA)</label>
+              <label class="check" style="grid-column: span 2;"><input type="checkbox" id="in-agent-memory" /> Mémoire visuelle</label>
+            </div>
+            <div class="tuning-grid" style="margin-top: 6px;">
+              <button id="btn-agent-apply" style="grid-column: span 2;">Appliquer les réglages agent</button>
+              <button id="btn-agent-resume" style="grid-column: span 2;">Reprendre l'agent (explicite)</button>
+              <button id="btn-memory-clear" style="grid-column: span 2;">Effacer la mémoire visuelle</button>
+            </div>
+            <div class="modal-note" style="font-size: 10px;">
+              Aucune image n'est enregistrée sur disque. L'arrêt d'urgence coupe mouvements autonomes,
+              observations et remarques ; rien ne redémarre sans reprise explicite.
+            </div>
+            <ul id="visual-memory-list" style="font-size: 10px; color: var(--muted); margin: 6px 0 0; padding-left: 16px; max-height: 110px; overflow: auto;">
+              <li>Aucun objet mémorisé.</li>
+            </ul>
+          </div>
         </aside>
       </main>
 
       <footer class="footer">
-        <button id="btn-settings" class="settings-btn" title="Réglages audio (micro, haut-parleurs)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h0a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h0a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v0a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>
+        <button id="btn-settings" class="settings-btn" title="Réglages (IA, caméra, vision, audio, apparence, confidentialité, visages)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06-.06a1.7 1.7 0 0 0 1.87.34h0a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55h0a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06-.06a1.7 1.7 0 0 0-.34 1.87v0a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0-4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>
           Réglages
         </button>
         <span><kbd>Échap</kbd> fermer le menu</span>
@@ -141,31 +356,120 @@
         <span id="conn-state" class="conn">connexion…</span>
       </footer>
 
+      <!-- ============ MODAL RÉGLAGES (centre de configuration) ============ -->
       <div class="modal-backdrop" id="settings-modal">
-        <div class="modal" role="dialog" aria-label="Réglages audio">
+        <div class="modal settings-modal" role="dialog" aria-label="Réglages">
           <div class="modal-head">
-            <span>Réglages audio</span>
+            <span id="settings-modal-title">Réglages</span>
             <button id="btn-settings-close" title="Fermer">✕</button>
           </div>
-          <label class="modal-field">
-            <span>Micro (entrée)</span>
-            <select id="sel-input"></select>
-          </label>
-          <label class="modal-field">
-            <span>Haut-parleurs (sortie)</span>
-            <select id="sel-output"></select>
-          </label>
-          <label class="modal-field check">
-            <input type="checkbox" id="in-voice-answers" />
-            <span>Stanley répond à voix haute</span>
-          </label>
-          <div class="modal-note">
-            Le changement de micro redémarre l'écoute. Transcription, mot de réveil
-            et voix restent 100 % locaux.
+          <div class="settings-tabs">
+            <button class="tab active" data-tab="ia">IA</button>
+            <button class="tab" data-tab="camera">Caméra</button>
+            <button class="tab" data-tab="vision">Vision</button>
+            <button class="tab" data-tab="audio">Audio</button>
+            <button class="tab" data-tab="appearance">Apparence</button>
+            <button class="tab" data-tab="privacy">Confidentialité</button>
+            <button class="tab" data-tab="faces">Visages</button>
           </div>
-          <div class="modal-actions">
+          <div class="settings-panels">
+            <!-- IA -->
+            <div class="tab-panel active" data-tab="ia">
+              <div class="block-head"><span>Modèle conversationnel</span></div>
+              <div class="tuning-grid">
+                <label>Fournisseur <select id="s-llm-provider"><option>groq</option><option>gemini</option><option>ollama</option></select></label>
+                <label>Modèle <input type="text" id="s-llm-model" /></label>
+                <label>Température <input type="number" id="s-llm-temp" step="0.1" min="0" max="2" /></label>
+                <label>Max tokens <input type="number" id="s-llm-max" step="1" min="1" /></label>
+              </div>
+              <div class="block-head"><span>Clés API (stockées dans .env, jamais affichées en clair)</span></div>
+              <div id="s-secrets-list" class="secrets-list"></div>
+              <div class="tuning-grid">
+                <label>Clé <select id="s-secret-provider"><option>groq</option><option>gemini</option><option>picovoice</option></select></label>
+                <input type="password" id="s-secret-value" placeholder="••••" />
+                <button id="btn-secret-set" class="primary small">Enregistrer</button>
+                <button id="btn-secret-del" class="ghost danger small">Supprimer</button>
+              </div>
+              <div id="s-secrets-status" class="modal-note" style="font-size:11px;"></div>
+            </div>
+            <!-- Caméra -->
+            <div class="tab-panel" data-tab="camera">
+              <div class="block-head"><span>Caméra</span></div>
+              <div class="tuning-grid">
+                <label>Index <input type="number" id="s-cam-index" value="0" min="0" max="5" disabled title="Doit rester 0 (Emeet PIXY)" /></label>
+                <label>Résolution <select id="s-cam-res"><option>640x480</option><option>1280x720</option></select></label>
+                <label>FPS <input type="number" id="s-cam-fps" value="12" min="1" max="60" /></label>
+                <button id="btn-cam-restart" class="primary small">Redémarrer caméra</button>
+              </div>
+              <div class="block-head"><span>Contrôle pan/tilt (VISCA/UVC)</span></div>
+              <div class="tuning-grid">
+                <label>Vitesse pan <input type="number" id="s-cam-pan" step="1" min="1" max="30" /></label>
+                <label>Vitesse tilt <input type="number" id="s-cam-tilt" step="1" min="1" max="30" /></label>
+                <label>Deadzone <input type="number" id="s-cam-deadzone" step="0.01" min="0" max="0.5" /></label>
+              </div>
+              <div class="modal-note">L'index caméra est verrouillé à 0 (Emeet PIXY). Aucun changement n'est persistant tant que le hardware n'est pas confirmé.</div>
+            </div>
+            <!-- Vision -->
+            <div class="tab-panel" data-tab="vision">
+              <div class="block-head"><span>Détection faciale</span></div>
+              <div class="tuning-grid">
+                <label class="check"><input type="checkbox" id="s-face-detect" /> Détection activée</label>
+                <label>Seuil détection <input type="number" id="s-face-conf" step="0.05" min="0.1" max="1" /></label>
+                <label>Max visages <input type="number" id="s-face-max" min="1" max="10" /></label>
+              </div>
+              <div class="block-head"><span>Reconnaissance individuelle (locale, pas d'image stockée)</span></div>
+              <div class="tuning-grid">
+                <label class="check"><input type="checkbox" id="s-face-recog" /> Reconnaissance activée</label>
+                <label>Seuil confiance <input type="number" id="s-face-thresh" step="0.05" min="0.1" max="1" /></label>
+              </div>
+              <div class="modal-note">Descripteur local léger (24×24 grayscale + gradients). Pas un DNI biométrique. Consent requis pour l'enregistrement.</div>
+            </div>
+            <!-- Audio -->
+            <div class="tab-panel" data-tab="audio">
+              <div class="block-head"><span>Périphériques audio</span></div>
+              <div class="tuning-grid">
+                <label>Micro <select id="s-audio-input"></select></label>
+                <label>Haut-parleurs <select id="s-audio-output"></select></label>
+                <label class="check"><input type="checkbox" id="s-audio-answers" /> Réponses vocales</label>
+              </div>
+              <div class="modal-note">Le changement de micro redémarre l'écoute. Tout reste 100 % local.</div>
+            </div>
+            <!-- Apparence -->
+            <div class="tab-panel" data-tab="appearance">
+              <div class="block-head"><span>Thème</span></div>
+              <div class="tuning-grid">
+                <label>Thème <select id="s-theme"><option>Stanley (sombre)</option><option>Clair</option></select></label>
+                <label class="check"><input type="checkbox" id="s-anim" /> Animations</label>
+              </div>
+              <div class="modal-note">L'identité visuelle Stanley (cyan #3fe3ff, fond #04070e) est conservée.</div>
+            </div>
+            <!-- Confidentialité -->
+            <div class="tab-panel" data-tab="privacy">
+              <div class="block-head"><span>Données</span></div>
+              <div class="tuning-grid">
+                <button id="btn-privacy-clear-history" class="ghost danger small">Effacer l'historique chat</button>
+                <button id="btn-privacy-clear-memory" class="ghost danger small">Effacer la mémoire visuelle</button>
+              </div>
+              <div class="block-head"><span>Historique & messages</span></div>
+              <div id="privacy-history-count" class="modal-note" style="font-size:11px;"></div>
+            </div>
+            <!-- Visages -->
+            <div class="tab-panel" data-tab="faces">
+              <div class="block-head"><span>Profils faciaux enregistrés</span></div>
+              <div id="faces-profiles-list" class="faces-list"></div>
+              <div class="tuning-grid">
+                <label>Nom <input type="text" id="s-face-enroll-name" placeholder="Nom du profil" /></label>
+                <label class="check"><input type="checkbox" id="s-face-consent" /> J'accepte l'enregistrement local de mon profil facial (aucune image stockée)</label>
+                <button id="btn-face-enroll" class="primary small">Enregistrer</button>
+                <button id="btn-face-status" class="ghost small">Rafraîchir statut</button>
+              </div>
+              <div id="faces-status" class="modal-note" style="font-size:11px;"></div>
+              <div class="modal-note">Aucune image n'est stockée. Seul un vecteur de description locale est conservé. Suppression irréversible.</div>
+            </div>
+          </div>
+          <div class="modal-actions settings-modal-actions">
+            <button id="btn-settings-cancel" class="ghost">Fermer</button>
             <button id="btn-settings-apply" class="primary">Appliquer</button>
-            <button id="btn-settings-cancel">Annuler</button>
           </div>
         </div>
       </div>

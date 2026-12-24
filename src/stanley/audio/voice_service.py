@@ -57,6 +57,8 @@ class VoiceService:
         self._last_voice = 0.0
         self._speech_seen = False
         self._last_transcript = ""
+        self._mic_level: float = 0.0  # niveau RMS instantané du micro (0..1)
+        self._paused = False
 
         self.stt = WhisperSTT(model_name=audio.stt_model, device=audio.stt_device)
         self.tts = PiperTTS(
@@ -83,6 +85,7 @@ class VoiceService:
             "state": state,
             "wake": self.wake.method if self.wake else "off",
             "ptt": self._ptt,
+            "paused": self._paused,
             "tts": self.tts.available,
             **extra,
         }
@@ -164,6 +167,11 @@ class VoiceService:
         audio = self._settings_provider().audio
 
         with self._lock:
+            # Niveau micro en temps réel (barre de son), toujours mesuré
+            self._mic_level = rms(block)
+            if self._paused:
+                return
+
             if self.state == "listening":
                 self._capture.append(block)
                 level = rms(block)
@@ -193,6 +201,8 @@ class VoiceService:
     # --------------------------------------------------------- commande PTT
     def ptt_down(self) -> None:
         with self._lock:
+            if self._paused:
+                return
             if self.state == "speaking":
                 self.tts.stop()  # interruption : on réécoute
             if self.state not in ("idle", "speaking"):
@@ -291,6 +301,26 @@ class VoiceService:
     def stop_speaking(self) -> None:
         self.tts.stop()
 
+    def pause_listening(self, reason: str = "user") -> dict:
+        """Interrompt l'écoute (PTT/wake) sans éteindre le micro ni la voix."""
+        with self._lock:
+            self._paused = True
+            self._ptt = False
+            if self.state == "listening":
+                self._capture = []
+            self.tts.stop()
+            self._set_state("idle", reason=reason, paused=True)
+        return {"ok": True, "paused": True, "state": self.state}
+
+    def resume_listening(self) -> dict:
+        with self._lock:
+            self._paused = False
+            if self.state in ("idle", "off"):
+                self._set_state("idle", paused=False)
+            else:
+                self._set_state(self.state, paused=False)
+        return {"ok": True, "paused": False, "state": self.state}
+
     # ----------------------------------------------------------------- ack
     def _play_ack(self) -> None:
         """Petit « bip » de reconnaissance du wake word."""
@@ -306,7 +336,19 @@ class VoiceService:
 
     # -------------------------------------------------------------- statut
     def get_status(self) -> dict:
+        import sounddevice as sd
+
         audio = self._settings_provider().audio
+        out_dev = audio.output_device
+        out_name = "défaut (système)"
+        try:
+            devs = sd.query_devices()
+            if out_dev is not None and 0 <= out_dev < len(devs):
+                out_name = str(devs[out_dev]["name"])
+        except Exception:  # noqa: BLE001
+            pass
+        with self._lock:
+            mic_level = self._mic_level
         return {
             "state": self.state,
             "error": self.mic_error,
@@ -316,5 +358,9 @@ class VoiceService:
             "tts_voice": audio.tts_voice,
             "tts_available": self.tts.available,
             "sample_rate": audio.sample_rate,
+            "paused": self._paused,
             "transcript": self._last_transcript,
+            "mic_level": round(mic_level, 4),
+            "output_device": out_dev,
+            "output_device_name": out_name,
         }

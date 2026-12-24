@@ -7,6 +7,10 @@ Stanley passe au suivant sans interrompre l'utilisateur.
 from __future__ import annotations
 
 import logging
+import asyncio
+import weakref
+
+import httpx
 from collections.abc import Awaitable, Callable
 
 import httpx
@@ -25,6 +29,17 @@ PROVIDERS: dict[str, ProviderFn] = {
 DEFAULT_ORDER = ("groq", "gemini", "ollama")
 
 log = logging.getLogger("stanley.brain.llm")
+
+
+_clients: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _shared_client() -> httpx.AsyncClient:
+    """Un client par boucle : la connexion HTTPS est réutilisée (réponses plus rapides)."""
+    loop = asyncio.get_running_loop()
+    if loop not in _clients:
+        _clients[loop] = httpx.AsyncClient()
+    return _clients[loop]
 
 
 class AllProvidersUnavailable(RuntimeError):
@@ -53,6 +68,18 @@ async def chat_with_fallback(
     """Essaie chaque fournisseur dans l'ordre et renvoie la première réponse."""
     log_ = logger or log
     order = list(provider_order) if provider_order else parse_order(None)
+    # Réglages IA persistés (température / tokens) appliqués sans casser les appels explicites.
+    try:
+        if "temperature" not in kwargs:
+            temp_env = env("LLM_TEMPERATURE")
+            if temp_env:
+                kwargs["temperature"] = float(temp_env)
+        if "max_tokens" not in kwargs:
+            tokens_env = env("LLM_MAX_TOKENS")
+            if tokens_env:
+                kwargs["max_tokens"] = int(tokens_env)
+    except ValueError:
+        pass
     failures: list[str] = []
     async with httpx.AsyncClient() as client:
         for name in order:
@@ -61,7 +88,11 @@ async def chat_with_fallback(
                 failures.append(f"{name}: inconnu")
                 continue
             try:
-                reply = await fn(messages, client=client, **kwargs)  # type: ignore[arg-type]
+                call_kwargs = dict(kwargs)
+                if name == "ollama":
+                    # Ollama local n'utilise pas max_tokens (pas de plafond dur ici).
+                    call_kwargs.pop("max_tokens", None)
+                reply = await fn(messages, client=client or _shared_client(), **call_kwargs)  # type: ignore[arg-type]
             except p.ProviderUnavailable as exc:
                 failures.append(str(exc))
                 log_.warning("Fournisseur %s indisponible : %s", name, exc.reason)

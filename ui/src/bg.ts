@@ -7,8 +7,8 @@ export interface BackgroundHandle {
 
 /** Décor 3D sobre : icosaèdre filaire + particules, réactif à l'état du menu. */
 export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
-  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: false, powerPreference: "low-power" });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1));
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
@@ -71,7 +71,12 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
   window.addEventListener("resize", resize);
 
   let last = performance.now();
+  // Si le GPU perd le contexte, on masque le décor au lieu de laisser un écran noir.
+  canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); canvas.style.display = "none"; });
+  canvas.addEventListener("webglcontextrestored", () => { canvas.style.display = ""; });
   const animate = (now: number) => {
+    // 30 images/s maximum, rien quand la fenêtre est masquée.
+    if (document.hidden || now - last < 32) { requestAnimationFrame(animate); return; }
     const dt = Math.min((now - last) / 1000, 0.05);
     last = now;
 

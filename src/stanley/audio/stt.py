@@ -102,7 +102,7 @@ class WhisperSTT:
             segments, _info = self._model.transcribe(
                 audio,
                 language=language,
-                beam_size=5,
+                beam_size=1,
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 400},
                 condition_on_previous_text=False,

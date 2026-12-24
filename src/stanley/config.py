@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SRC_DIR = ROOT_DIR / "src"
@@ -30,6 +30,11 @@ HAND_LANDMARKER_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
     "hand_landmarker/float16/1/hand_landmarker.task"
 )
+FACE_DETECTOR_MODEL = MODELS_DIR / "blaze_face_short_range.tflite"
+FACE_DETECTOR_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
 PIPER_DIR = MODELS_DIR / "piper"
 VOSK_DIR = MODELS_DIR / "vosk"
 VOSK_MODEL_NAME = "vosk-model-small-fr-0.22"
@@ -40,7 +45,7 @@ PORCUPINE_DIR = MODELS_DIR / "porcupine"
 
 
 class VisionSettings(BaseModel):
-    camera_index: int = 0
+    camera_index: int = 1
     width: int = 640
     height: int = 480
     target_fps: int = 30
@@ -60,6 +65,13 @@ class GestureSettings(BaseModel):
     pinch_exit_ratio: float = 0.38
     pinch_confirm_ms: int = 150
     pinch_release_ms: int = 120
+
+    @model_validator(mode="after")
+    def _keep_hysteresis(self) -> "GestureSettings":
+        # Sortie <= entrée : le pincement clignote. On garde toujours une marge.
+        if self.pinch_exit_ratio < self.pinch_enter_ratio + 0.05:
+            self.pinch_exit_ratio = self.pinch_enter_ratio + 0.05
+        return self
 
     # Main ouverte / poing
     min_open_fingers: int = 4
@@ -99,7 +111,7 @@ class AudioSettings(BaseModel):
     voice_answers: bool = True
     wakeword: str = "auto"  # auto | porcupine | vosk | off
     vad_threshold: float = 0.006
-    silence_ms: int = 900
+    silence_ms: int = 650
     max_record_s: float = 12.0
 
 
@@ -107,6 +119,74 @@ class AISettings(BaseModel):
     provider_order: list[Literal["groq", "gemini", "ollama"]] = Field(
         default_factory=lambda: ["groq", "gemini", "ollama"]
     )
+    temperature: float = 0.4
+    max_tokens: int = 700
+    groq_model: str = ""
+    gemini_model: str = ""
+    ollama_model: str = ""
+    ollama_url: str = ""
+    ollama_think: bool = False
+
+
+class AgentSettings(BaseModel):
+    """Réglages de l'agent incarné (perception, curiosité, exploration, mémoire)."""
+
+    enabled: bool = True
+    observation_enabled: bool = True
+    spontaneous_enabled: bool = True
+    exploration_enabled: bool = True
+    visual_memory_enabled: bool = True
+    zoom_enabled: bool = True
+
+    max_tool_steps: int = 6
+    observation_interval_s: float = 8.0
+    change_threshold: float = 0.035
+    spontaneous_cooldown_s: float = 60.0
+    spontaneous_min_confidence: float = 0.55
+    spontaneous_object_cooldown_s: float = 600.0
+    memory_min_confidence: float = 0.55
+
+    exploration_idle_s: float = 25.0
+    exploration_interval_s: float = 12.0
+    exploration_dwell_s: float = 2.5
+    exploration_max_steps: int = 4
+    exploration_rest_s: float = 90.0
+    exploration_zone_ttl_s: float = 180.0
+
+    search_max_moves: int = 5
+    search_timeout_s: float = 40.0
+    pointing_confidence: float = 0.6
+    pointing_cone_deg: float = 18.0
+    pointing_ambiguity_margin: float = 0.12
+    manual_hold_s: float = 1.5
+
+
+class FaceSettings(BaseModel):
+    """Détection et reconnaissance faciale locale (descripteurs, jamais d'images)."""
+
+    detection_enabled: bool = True
+    detection_confidence: float = 0.5
+    max_faces: int = 5
+    recognition_enabled: bool = True
+    match_threshold: float = 0.78
+    enroll_samples: int = 5
+    follow_search_max_steps: int = 6
+
+
+class AppearanceSettings(BaseModel):
+    accent: str = "#3fe3ff"
+    animations: bool = True
+
+
+class Scene3DSettings(BaseModel):
+    """Environnement 3D partagé (LAB / AR CAM / AR SCREEN)."""
+
+    default_mode: Literal["lab", "ar_cam", "ar_screen"] = "lab"
+    marker_size_m: float = 0.10
+    marker_dict: Literal["DICT_4X4_50", "DICT_5X5_100", "DICT_6X6_250"] = "DICT_4X4_50"
+    anchor_enabled: bool = True
+    anchor_interval_s: float = 0.08
+    anchor_lost_after_s: float = 0.6
 
 
 class Settings(BaseModel):
@@ -114,6 +194,10 @@ class Settings(BaseModel):
     gestures: GestureSettings = Field(default_factory=GestureSettings)
     audio: AudioSettings = Field(default_factory=AudioSettings)
     ai: AISettings = Field(default_factory=AISettings)
+    agent: AgentSettings = Field(default_factory=AgentSettings)
+    faces: FaceSettings = Field(default_factory=FaceSettings)
+    appearance: AppearanceSettings = Field(default_factory=AppearanceSettings)
+    scene3d: Scene3DSettings = Field(default_factory=Scene3DSettings)
 
 
 _lock = threading.Lock()
@@ -161,3 +245,81 @@ def load_env() -> None:
 
 def env(key: str, default: str = "") -> str:
     return os.environ.get(key, default).strip()
+
+
+# ------------------------------------------------------------------ secrets
+SECRET_KEYS = {
+    "groq": "GROQ_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "picovoice": "PICOVOICE_ACCESS_KEY",
+}
+
+
+def mask_secret(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 4:
+        return "••••"
+    return f"••••{raw[-4:]}"
+
+
+def secret_status() -> dict[str, dict[str, object]]:
+    """État masqué des clés (jamais la valeur complète)."""
+    out: dict[str, dict[str, object]] = {}
+    for provider, key in SECRET_KEYS.items():
+        value = env(key)
+        out[provider] = {"configured": bool(value), "masked": mask_secret(value), "env": key}
+    return out
+
+
+def _upsert_env_file(key: str, value: str) -> None:
+    """Met à jour une clé dans .env sans toucher aux autres lignes."""
+    lines: list[str] = []
+    if ENV_PATH.exists():
+        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+    replaced = False
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(f"{key}=") or stripped.startswith(f"export {key}="):
+            if value:
+                out.append(f"{key}={value}")
+            replaced = True
+        else:
+            out.append(line)
+    if not replaced and value:
+        out.append(f"{key}={value}")
+    ENV_PATH.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+
+
+def set_secret(provider: str, value: str | None) -> dict[str, object]:
+    """Enregistre (ou efface) une clé dans .env et l'environnement courant."""
+    key = SECRET_KEYS.get(provider.strip().lower())
+    if key is None:
+        raise KeyError(f"fournisseur_inconnu:{provider}")
+    clean = (value or "").strip()
+    if clean:
+        os.environ[key] = clean
+        _upsert_env_file(key, clean)
+    else:
+        os.environ.pop(key, None)
+        _upsert_env_file(key, "")
+    return secret_status()[provider.strip().lower()]
+
+
+def apply_ai_settings(settings: AISettings) -> None:
+    """Répercute les réglages IA modèles dans l'environnement des fournisseurs."""
+    mapping = {
+        "GROQ_MODEL": settings.groq_model.strip(),
+        "GEMINI_MODEL": settings.gemini_model.strip(),
+        "OLLAMA_MODEL": settings.ollama_model.strip(),
+        "OLLAMA_URL": settings.ollama_url.strip(),
+        "OLLAMA_THINK": "1" if settings.ollama_think else "0",
+        "LLM_PROVIDER_ORDER": ",".join(settings.provider_order),
+        "LLM_TEMPERATURE": str(settings.temperature),
+        "LLM_MAX_TOKENS": str(max(64, int(settings.max_tokens))),
+    }
+    for key, value in mapping.items():
+        if value:
+            os.environ[key] = value

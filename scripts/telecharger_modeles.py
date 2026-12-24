@@ -60,6 +60,17 @@ def download_hand() -> None:
     _download(HAND_URL, HAND_PATH)
 
 
+FACE_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
+FACE_PATH = MODELS / "blaze_face_short_range.tflite"
+
+
+def download_face() -> None:
+    _download(FACE_URL, FACE_PATH, min_bytes=100_000)
+
+
 def download_piper() -> None:
     _download(PIPER_BASE_URL + f"{PIPER_VOICE}.onnx", PIPER_DIR / f"{PIPER_VOICE}.onnx", min_bytes=1_000_000)
     _download(PIPER_BASE_URL + f"{PIPER_VOICE}.onnx.json", PIPER_DIR / f"{PIPER_VOICE}.onnx.json", min_bytes=100)
@@ -95,6 +106,7 @@ def download_whisper() -> None:
 
 TASKS = {
     "hand": download_hand,
+    "face": download_face,
     "piper": download_piper,
     "vosk": download_vosk,
     "whisper": download_whisper,
