@@ -28,6 +28,7 @@ from typing import Any
 
 import numpy as np
 
+from .models import build_extra_details, validate_model_definition
 from .store import COLOR_NAMES, PRIMITIVES, Scene3DError, SceneStore, _norm
 
 
@@ -77,6 +78,7 @@ class ProceduralBackend(GenerationBackend):
     TEMPLATE_KEYWORDS = (
         ("robot", ("robot", "automate", "androide", "mecha", "ia")),
         ("maison", ("maison", "house", "batiment", "chalet", "cabane", "villa")),
+        ("bonhomme", ("bonhomme", "personnage", "personne", "humain", "person", "human", "garcon", "fille", "homme", "femme")),
         ("piscine", ("piscine", "pool", "bassin")),
         ("chaise", ("chaise", "chair", "siège", "siege", "fauteuil")),
         ("table", ("table", "bureau", "établi", "etabli")),
@@ -500,6 +502,46 @@ class GenerationService:
             "estimated": chosen.estimated,
             "model_3d_genere_par_ia": chosen.method == "external_adapter",
         }
+
+    def generate_from_definition(
+        self,
+        definition: Any,
+        *,
+        name: str | None = None,
+        position: Any = None,
+        rotation: Any = None,
+        scale: Any = None,
+        color: str | None = None,
+    ) -> dict[str, Any]:
+        """Valide une définition JSON fournie par l'IA puis construit le groupe."""
+        report = validate_model_definition(definition)
+        if not report["valid"]:
+            raise Scene3DError("definition_invalide:" + ";".join(report["errors"][:5]))
+        created = self.store.create_model_from_definition(
+            definition, name=name, position=position, rotation=rotation, scale=scale, color=color
+        )
+        created["validation"] = {
+            "errors": report["errors"],
+            "warnings": report["warnings"],
+            "intersections": report["intersections"],
+            "part_count": report["part_count"],
+        }
+        return created
+
+    def add_details(
+        self,
+        *,
+        name: Any = None,
+        id: Any = None,
+        template: str | None = None,
+    ) -> dict[str, Any]:
+        """Ajoute des détails à un groupe existant sans le recréer."""
+        with self.store._lock:  # noqa: SLF001
+            group = self.store._find_one_locked({"name": name, "id": id}, required=True)  # noqa: SLF001
+            tpl = (template or group.get("template") or "").strip().lower()
+            if not build_extra_details(tpl, set()):
+                raise Scene3DError(f"details_non_disponibles:{tpl or 'inconnu'}")
+        return self.store.add_model_details(template=tpl, name=name, id=id)
 
     def generate_from_image(
         self,

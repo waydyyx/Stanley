@@ -26,6 +26,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .models import build_detailed_template, build_extra_details, validate_model_definition
+
 PRIMITIVES = ("box", "sphere", "cylinder", "cone", "plane", "torus")
 MODES = ("lab", "ar_cam", "ar_screen")
 MAX_OBJECTS = 500
@@ -209,7 +211,7 @@ class SceneStore:
                 continue
             try:
                 kind = str(item.get("kind", "box"))
-                if kind not in PRIMITIVES and kind != "imported":
+                if kind not in PRIMITIVES and kind not in ("imported", "group"):
                     continue
                 oid = int(item.get("id", 0) or 0)
                 if oid <= 0 or oid in seen_ids:
@@ -417,6 +419,20 @@ class SceneStore:
         if len(exact) > 1:
             raise self._ambiguous_error(exact)
 
+        # Pièce nommée d'un modèle : « porte » cible « maison_porte », pas « maison_porte_cadre ».
+        suffix_exact = []
+        for obj in self._objects:
+            raw_name = str(obj.get("name") or "")
+            if "_" not in raw_name:
+                continue
+            parts = raw_name.rsplit("_", 1)
+            if _norm(parts[1]) == without_fillers:
+                suffix_exact.append(obj)
+        if len(suffix_exact) == 1:
+            return suffix_exact[0]
+        if len(suffix_exact) > 1:
+            raise self._ambiguous_error(suffix_exact)
+
         tokens = [t for t in query.split() if t and t not in _REF_FILLERS]
         want_last = any(t in {"dernier", "derniere", "last", "recent"} for t in tokens)
         semantic_tokens = [t for t in tokens if t not in {"dernier", "derniere", "last", "recent"}]
@@ -617,7 +633,13 @@ class SceneStore:
         base_scale = [v * sf for v in base_scale]
         main_color = _color(color, "#3fe3ff")
         parts: list[dict[str, Any]] = []
-        if tpl in ("robot", "automate"):
+        detailed = build_detailed_template(tpl, main_color)
+        if detailed is not None:
+            report = validate_model_definition({"parts": detailed})
+            if not report["valid"]:
+                raise Scene3DError("modele_detaille_invalide:" + ";".join(report["errors"][:4]))
+            parts = detailed
+        elif tpl in ("robot", "automate"):
             parts = [
                 {"kind": "box", "suffix": "corps", "position": [0, 1.0, 0], "size": [0.7, 0.9, 0.4], "color": main_color, "material": {"metalness": 0.6, "roughness": 0.3}},
                 {"kind": "sphere", "suffix": "tete", "position": [0, 1.75, 0], "size": [0.5, 0.5, 0.5], "color": "#d8e6f0", "material": {"metalness": 0.4, "roughness": 0.3}},
@@ -627,15 +649,6 @@ class SceneStore:
                 {"kind": "box", "suffix": "jambe_droite", "position": [0.2, 0.3, 0], "size": [0.22, 0.6, 0.24], "color": "#46515f"},
                 {"kind": "sphere", "suffix": "oeil_gauche", "position": [-0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#3fe3ff", "material": {"emissive": "#3fe3ff", "emissive_intensity": 1.2}},
                 {"kind": "sphere", "suffix": "oeil_droit", "position": [0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#3fe3ff", "material": {"emissive": "#3fe3ff", "emissive_intensity": 1.2}},
-            ]
-        elif tpl in ("maison", "house"):
-            parts = [
-                {"kind": "box", "suffix": "corps", "position": [0, 1.3, 0], "size": [3.2, 2.6, 2.6], "color": "#e6dccf"},
-                {"kind": "cone", "suffix": "toit", "position": [0, 3.15, 0], "size": [3.6, 1.4, 3.0], "color": "#a3472d"},
-                {"kind": "box", "suffix": "porte", "position": [0, 0.9, 1.32], "size": [0.75, 1.8, 0.08], "color": "#5a3a24"},
-                {"kind": "box", "suffix": "fenetre", "position": [1.0, 1.55, 1.32], "size": [0.65, 0.65, 0.06], "color": "#8ed8ff", "material": {"opacity": 0.75, "metalness": 0.2}},
-                {"kind": "box", "suffix": "fenetre_gauche", "position": [-1.0, 1.55, 1.32], "size": [0.65, 0.65, 0.06], "color": "#8ed8ff", "material": {"opacity": 0.75, "metalness": 0.2}},
-                {"kind": "box", "suffix": "cheminee", "position": [0.9, 3.45, -0.4], "size": [0.45, 1.2, 0.45], "color": "#8d6e63"},
             ]
         elif tpl in ("piscine", "pool"):
             parts = [
@@ -712,6 +725,140 @@ class SceneStore:
             **result,
             "state": state,
             "note": "Assemblage procédural de primitives, pas une génération 3D par IA.",
+        }
+
+    def create_model_from_definition(
+        self,
+        definition: Any,
+        *,
+        name: str | None = None,
+        position: Any = None,
+        rotation: Any = None,
+        scale: Any = None,
+        color: str | None = None,
+    ) -> dict[str, Any]:
+        """Crée un groupe à partir d'une définition JSON validée (aucun code exécuté)."""
+        report = validate_model_definition(definition)
+        if not report["valid"]:
+            raise Scene3DError("definition_invalide:" + ";".join(report["errors"][:5]))
+        base_pos = _vec3(position, "position", [0.0, 0.0, 0.0])
+        base_rot = _vec3(rotation, "rotation", [0.0, 0.0, 0.0])
+        base_scale = _vec3(scale, "echelle", [1.0, 1.0, 1.0])
+        group_name = (name or str((definition or {}).get("name") if isinstance(definition, dict) else "") or "modele").strip()[:60]
+        main_color = _color(color, "#3fe3ff")
+        parts = report["parts"]
+        with self._lock:
+            if len(self._objects) + len(parts) + 1 > MAX_OBJECTS:
+                raise Scene3DError("limite_objets_atteinte")
+            self._push_undo_locked()
+            group = self._new_object_locked(
+                {
+                    "kind": "group",
+                    "name": group_name,
+                    "position": base_pos,
+                    "rotation": base_rot,
+                    "scale": base_scale,
+                    "size": [1.0, 1.0, 1.0],
+                    "material": self._default_material(main_color),
+                    "template": "definition",
+                    "note": "modèle JSON validé (pièces nommées, sans code)",
+                }
+            )
+            children = []
+            for part in parts:
+                pmat = self._default_material(part.get("color") or main_color, **(part.get("material") or {}))
+                child = self._new_object_locked(
+                    {
+                        "kind": part["kind"],
+                        "name": f"{group_name}_{part['suffix']}"[:80],
+                        "parent_id": group["id"],
+                        "position": part.get("position", [0, 0, 0]),
+                        "rotation": part.get("rotation", [0, 0, 0]),
+                        "scale": part.get("scale", [1, 1, 1]),
+                        "size": part.get("size", [1, 1, 1]),
+                        "material": pmat,
+                        "note": f"partie de {group_name}",
+                    }
+                )
+                children.append(child)
+            self._selected_id = group["id"]
+            result = {"group": copy.deepcopy(group), "children": [copy.deepcopy(c) for c in children]}
+            state = self.state()
+        self._commit("create_model_from_definition")
+        return {
+            "ok": True,
+            **result,
+            "state": state,
+            "validation": {
+                "part_count": report["part_count"],
+                "warnings": report["warnings"],
+                "intersections": report["intersections"],
+            },
+            "note": "Modèle construit depuis une définition JSON validée, sans code exécuté.",
+        }
+
+    def add_model_details(
+        self,
+        *,
+        template: str | None = None,
+        name: Any = None,
+        id: Any = None,
+    ) -> dict[str, Any]:
+        """Ajoute des détails à un groupe existant sans recréer le modèle."""
+        with self._lock:
+            ref = name if (name is not None and str(name).strip()) else id
+            group = self._find_one_locked(ref, required=True)
+            if group.get("kind") != "group":
+                raise Scene3DError("groupe_requis")
+            tpl = (template or group.get("template") or "").strip().lower()
+            prefix = f"{group['name']}_"
+            existing = set()
+            for obj in self._objects:
+                if obj.get("parent_id") == group["id"] and obj["name"].startswith(prefix):
+                    existing.add(obj["name"][len(prefix):])
+            extras = build_extra_details(tpl, existing)
+            extras = [p for p in extras if p["suffix"] not in existing]
+            if not extras:
+                return {
+                    "ok": True,
+                    "group": copy.deepcopy(group),
+                    "children": [],
+                    "added": 0,
+                    "state": self.state(),
+                    "note": "Aucun détail supplémentaire disponible pour ce modèle.",
+                }
+            if len(self._objects) + len(extras) > MAX_OBJECTS:
+                raise Scene3DError("limite_objets_atteinte")
+            self._push_undo_locked()
+            children = []
+            for part in extras:
+                pmat = self._default_material(part.get("color") or "#3fe3ff", **(part.get("material") or {}))
+                child = self._new_object_locked(
+                    {
+                        "kind": part["kind"],
+                        "name": f"{group['name']}_{part['suffix']}"[:80],
+                        "parent_id": group["id"],
+                        "position": part.get("position", [0, 0, 0]),
+                        "rotation": part.get("rotation", [0, 0, 0]),
+                        "scale": part.get("scale", [1, 1, 1]),
+                        "size": part.get("size", [1, 1, 1]),
+                        "material": pmat,
+                        "note": f"détail ajouté de {group['name']}",
+                    }
+                )
+                children.append(child)
+            self._selected_id = group["id"]
+            new_group = copy.deepcopy(group)
+            state = self.state()
+            result_children = [copy.deepcopy(c) for c in children]
+        self._commit("add_model_details")
+        return {
+            "ok": True,
+            "group": new_group,
+            "children": result_children,
+            "added": len(result_children),
+            "state": state,
+            "note": f"{len(result_children)} détail(s) ajouté(s) sans recréer le modèle.",
         }
 
     def add_imported_model(
@@ -984,7 +1131,20 @@ class SceneStore:
             targets = self._resolve_targets_locked(refs)
             self._push_undo_locked()
             changed = []
+            expanded: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
             for obj in targets:
+                if obj["id"] not in seen_ids:
+                    seen_ids.add(obj["id"])
+                    expanded.append(obj)
+                if obj.get("kind") == "group":
+                    # Peindre un groupe propage la matière aux descendants.
+                    for child in self._objects:
+                        if child.get("parent_id") != obj["id"] or child["id"] in seen_ids:
+                            continue
+                        seen_ids.add(child["id"])
+                        expanded.append(child)
+            for obj in expanded:
                 mat = copy.deepcopy(obj["material"])
                 if "color" in overrides:
                     mat["color"] = _color(overrides["color"], mat.get("color", "#3fe3ff"))
