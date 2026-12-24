@@ -1138,12 +1138,16 @@ class SceneStore:
                     seen_ids.add(obj["id"])
                     expanded.append(obj)
                 if obj.get("kind") == "group":
-                    # Peindre un groupe propage la matière aux descendants.
-                    for child in self._objects:
-                        if child.get("parent_id") != obj["id"] or child["id"] in seen_ids:
+                    # Peindre un groupe propage la matière à tous les descendants (récursif).
+                    stack = [o for o in self._objects if o.get("parent_id") == obj["id"]]
+                    while stack:
+                        child = stack.pop()
+                        if child["id"] in seen_ids:
                             continue
                         seen_ids.add(child["id"])
                         expanded.append(child)
+                        if child.get("kind") == "group":
+                            stack.extend([o for o in self._objects if o.get("parent_id") == child["id"]])
             for obj in expanded:
                 mat = copy.deepcopy(obj["material"])
                 if "color" in overrides:
