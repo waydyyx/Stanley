@@ -70,6 +70,9 @@ class VoiceService:
         self._noise_floor: float = 0.0
         self._calibrated_threshold: float = float(audio.vad_threshold)
         self._pending_confirmation: str | None = None
+        self._followup_until: float = 0.0
+        self._speech_interrupted = False
+        self._voice_identity = None  # callable optionnel (samples, rate) -> {action: allow|guest|keyboard}
 
         self.stt = WhisperSTT(model_name=audio.stt_model, device=audio.stt_device)
         self.tts = PiperTTS(
@@ -216,11 +219,33 @@ class VoiceService:
                 # Durée max (jusqu'à 60 s configurable)
                 elif now - self._capture_started >= audio.max_record_s:
                     self._finish_capture_locked("max")
-            elif self.state == "idle" and self.wake is not None and self.wake.enabled:
-                mono16 = resample(block, audio.sample_rate, audio.stt_rate)
-                if self.wake.feed(mono16):
-                    self.log.info("Wake word détecté — écoute")
+            elif self.state == "speaking":
+                # Barge-in : la voix de l'utilisateur interrompt la parole TTS.
+                exp = self._settings_provider().experience
+                threshold = adaptive_vad_threshold(audio.vad_threshold, self._noise_floor)
+                if exp.barge_in_enabled and level >= max(threshold * 2.5, 0.025):
+                    self._speech_interrupted = True
+                    self.tts.stop()
                     self._begin_capture_locked(wake=True)
+                    self._wake_mode = True
+                    self._set_state("listening", barge_in=True)
+            elif self.state == "idle":
+                exp = self._settings_provider().experience
+                now = time.perf_counter()
+                if exp.followup_window_s > 0 and self._followup_until > now:
+                    threshold = adaptive_vad_threshold(audio.vad_threshold, self._noise_floor)
+                    if level >= max(threshold * 1.5, 0.012):
+                        # Conversation de suivi : pas besoin de répéter « Stanley ».
+                        self._followup_until = 0.0
+                        self._begin_capture_locked(wake=True)
+                        self._wake_mode = True
+                        self._set_state("listening", followup=True)
+                        return
+                elif self.wake is not None and self.wake.enabled:
+                    mono16 = resample(block, audio.sample_rate, audio.stt_rate)
+                    if self.wake.feed(mono16):
+                        self.log.info("Wake word détecté — écoute")
+                        self._begin_capture_locked(wake=True)
 
     # --------------------------------------------------------- commande PTT
     def ptt_down(self) -> None:
@@ -355,29 +380,86 @@ class VoiceService:
                     await self.speak_reply(prompt)
                 return
 
+            # Reconnaissance de voix de confort (si activée et consentie).
+            if self._voice_identity is not None:
+                try:
+                    identity = self._voice_identity(mono16, int(stt_rate))
+                except Exception as exc:  # noqa: BLE001
+                    self.log.info("Reconnaissance vocale ignorée : %s", exc)
+                    identity = {"action": "allow"}
+                action = str((identity or {}).get("action", "allow"))
+                if action in ("guest", "keyboard"):
+                    self._bus.publish(
+                        {
+                            "type": "assistant_reply",
+                            "text": (
+                                "Voix inconnue : mode invité, seules les commandes simples sont disponibles."
+                                if action == "guest"
+                                else "Voix inconnue : utilise le clavier ou demande à Dylan d'enregistrer sa voix."
+                            ),
+                            "source": "voice",
+                            "action": f"voice_id_{action}",
+                        }
+                    )
+                    if action == "guest":
+                        self._followup_until = time.perf_counter()
+                    else:
+                        self._followup_until = 0.0
+                    self._set_state("idle", note="voix_inconnue")
+                    return
+
             self._set_state("thinking")
             reply = await self._assistant.handle_text(text, source="voice")
             self._set_state("idle")
             if self.tts.available and self._settings_provider().audio.voice_answers and reply.text:
                 await self.speak_reply(reply.text)
+            exp = self._settings_provider().experience
+            if exp.followup_window_s > 0:
+                self._followup_until = time.perf_counter() + float(exp.followup_window_s)
+                self._set_state("idle", followup=True)
         except Exception as exc:  # noqa: BLE001
             self.log.error("Pipeline vocal échoué : %s", exc, exc_info=True)
             self._set_state("error", error=str(exc))
             self._set_state("idle")
 
     # ------------------------------------------------------------- parole TTS
+    @staticmethod
+    def _split_sentences(text: str) -> list[str]:
+        import re as _re
+
+        clean = " ".join((text or "").split())
+        if not clean:
+            return []
+        parts = [p.strip() for p in _re.split(r"(?<=[.!?…])\s+", clean) if p.strip()]
+        return parts or [clean]
+
     async def speak_reply(self, text: str) -> None:
         if not self.tts.available:
             return
+        self._speech_interrupted = False
         self._set_state("speaking")
         loop = asyncio.get_running_loop()
+        exp = self._settings_provider().experience
+        sentences = self._split_sentences(text) if exp.voice_progressive else [text]
         try:
-            await loop.run_in_executor(None, self.tts.speak, text)
+            for idx, sentence in enumerate(sentences):
+                if self._speech_interrupted:
+                    break
+                self._bus.publish(
+                    {
+                        "type": "assistant_speech_sentence",
+                        "index": idx,
+                        "total": len(sentences),
+                        "text": sentence,
+                    }
+                )
+                await loop.run_in_executor(None, self.tts.speak, sentence)
         finally:
             if self.state == "speaking":
                 self._set_state("idle")
 
     def stop_speaking(self) -> None:
+        self._speech_interrupted = True
         self.tts.stop()
 
     def pause_listening(self, reason: str = "user") -> dict:
