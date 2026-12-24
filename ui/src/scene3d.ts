@@ -281,6 +281,7 @@ export function createScene3D(
 
   // ---------- Mode ----------
   async function setMode(mode: string) {
+    const modeChanged = mode !== currentMode;
     currentMode = mode;
     grid.visible = mode === "lab";
     axes.visible = mode === "lab";
@@ -290,29 +291,33 @@ export function createScene3D(
     renderer.domElement.style.backgroundColor = ar ? "transparent" : "";
     scene.fog = ar ? null : (mode === "lab" ? new THREE.FogExp2(0x02050a, 0.04) : new THREE.FogExp2(0x02050a, 0.02));
 
-    if (mode === "ar_cam") {
-      stopARScreenPanel();
-      startARVideo();
-      // Vue depuis la caméra réelle : on place la Three caméra en avant du repère.
-      camera.position.set(0, 2.5, 10);
-      camera.lookAt(0, 1.8, 0);
-      controls.enabled = false;
-    } else if (mode === "ar_screen") {
-      stopARVideo();
-      startARScreenPanel();
-      camera.position.set(3, 2, 4);
-      camera.lookAt(0, 0, 0);
-      controls.enabled = true;
-    } else {
-      // LAB
-      stopARVideo();
-      stopARScreenPanel();
-      camera.position.set(3, 2, 4);
-      camera.lookAt(0, 0, 0);
-      controls.enabled = true;
+    // On ne recadre la caméra que si le mode change vraiment, sinon on
+    // effacerait le zoom/dezoom de l'utilisateur à chaque mise à jour d'objet.
+    if (modeChanged) {
+      if (mode === "ar_cam") {
+        stopARScreenPanel();
+        startARVideo();
+        // Vue depuis la caméra réelle : on place la Three caméra en avant du repère.
+        camera.position.set(0, 2.5, 10);
+        camera.lookAt(0, 1.8, 0);
+        controls.enabled = false;
+      } else if (mode === "ar_screen") {
+        stopARVideo();
+        startARScreenPanel();
+        camera.position.set(3, 2, 4);
+        camera.lookAt(0, 0, 0);
+        controls.enabled = true;
+      } else {
+        // LAB
+        stopARVideo();
+        stopARScreenPanel();
+        camera.position.set(3, 2, 4);
+        camera.lookAt(0, 0, 0);
+        controls.enabled = true;
+      }
     }
-
     updateSelectionUI();
+    setModeUI(mode);
   }
 
   // ---------- État backend -> Three.js ----------
