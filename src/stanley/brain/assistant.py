@@ -93,6 +93,11 @@ _RE_SCENE_DELETE_NAMED = re.compile(
     r"^\s*(?:supprime|efface|enl[èe]ve|retire)\s+(?:l['’]objet\s+)?(.+?)\s*$",
     re.I,
 )
+# "Supprime/efface/vide tout" (sans le mot scène) = vider toute la scène.
+_RE_SCENE_CLEAR_ALL = re.compile(
+    r"^\s*(?:vide|efface|supprime|enl[èe]ve|retire)\s+tout\s*$",
+    re.I,
+)
 _RE_SCENE_SELECT = re.compile(
     r"^\s*(?:s[ée]lectionne|choisis|pointe|prends)\s+(?:l['’]objet\s+)?(.+?)\s*$",
     re.I,
@@ -549,6 +554,21 @@ class Assistant:
                     source="local",
                     action="scene_error",
                     data={"error": msg, "target": target},
+                )
+
+            if _RE_SCENE_CLEAR_ALL.search(text):
+                try:
+                    count = len(self._scene.state().get("objects") or [])
+                except Exception:  # noqa: BLE001
+                    count = 0
+                if count == 0:
+                    return AssistantReply("La scène est déjà vide.", source="local", action="noop")
+                self._pending_action = "clear_scene"
+                return AssistantReply(
+                    f"La scène contient {count} objet(s). Veux-tu vraiment tout supprimer ?",
+                    source="local",
+                    action="confirm_clear_scene",
+                    data={"count": count},
                 )
 
             m_named_delete = _RE_SCENE_DELETE_NAMED.search(text)

@@ -36,7 +36,7 @@ class GazeController:
         detector_factory: Callable[[], Any] | None = None,
         max_steps: int = 3,
         deadzone: float = 0.10,
-        settle_s: float = 0.18,
+        settle_s: float = 0.6,
         scan_steps: int = 5,
         identity_service: Any | None = None,
         sleep: Callable[[float], None] = time.sleep,
