@@ -2720,3 +2720,126 @@ kbd { border-radius: 3px; background: rgba(17, 25, 31, 0.8); color: var(--ink); 
   .assistant-page .voice-controls { width: 100%; justify-content: flex-end; }
   .assistant-page .assistant-holo { height: 190px; }
 }
+
+/* ------------------------------------------------------------------ R3 : notes */
+.notes-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(100%, 1160px);
+  min-height: calc(100% - 84px);
+}
+.notes-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid rgba(177, 211, 221, 0.13);
+  border-radius: 4px;
+  background: rgba(13, 20, 25, 0.68);
+}
+.notes-search { flex: 1 1 260px; min-width: 180px; }
+.notes-search input,
+#notes-folder,
+#note-title,
+#note-content {
+  border: 1px solid rgba(177, 211, 221, 0.15);
+  border-radius: 4px;
+  background: rgba(5, 11, 15, 0.78);
+  color: var(--ink);
+  font: inherit;
+}
+.notes-search input { min-height: 38px; padding: 9px 12px; font-size: 12px; }
+#notes-folder { min-height: 38px; padding: 0 10px; font-size: 11px; }
+.notes-toolbar .check {
+  color: #b7c1c4;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.notes-toolbar input[type="checkbox"] { accent-color: var(--accent); }
+#btn-notes-add { min-height: 38px; border-radius: 4px; white-space: nowrap; }
+.notes-split { display: grid; grid-template-columns: minmax(210px, 30%) minmax(0, 1fr); gap: 12px; }
+.notes-list-wrap,
+.notes-editor-wrap { min-width: 0; min-height: 0; }
+.notes-list-wrap { flex: none; }
+.notes-list {
+  padding: 0;
+  border: 1px solid rgba(177, 211, 221, 0.13);
+  border-radius: 4px;
+  background: rgba(9, 15, 20, 0.68);
+  gap: 0;
+}
+.note-item {
+  position: relative;
+  gap: 5px;
+  padding: 13px 14px;
+  border: 0;
+  border-bottom: 1px solid rgba(177, 211, 221, 0.09);
+  border-radius: 0;
+  background: transparent;
+  transition: background 150ms ease, color 150ms ease;
+}
+.note-item:last-child { border-bottom: 0; }
+.note-item:hover { border-color: rgba(177, 211, 221, 0.09); background: rgba(177, 211, 221, 0.035); }
+.note-item.selected {
+  border-color: rgba(177, 211, 221, 0.09);
+  background: rgba(var(--accent-rgb), 0.065);
+}
+.note-item.selected::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  background: var(--accent);
+}
+.note-item .ntitle { font-size: 12px; }
+.note-item .nmeta { font-size: 9px; letter-spacing: 0.04em; }
+.note-item .ncontent { color: #aeb9bd; font-size: 11px; line-height: 1.5; }
+.notes-empty { padding: 28px 18px; font-size: 12px; }
+.notes-editor {
+  min-height: 100%;
+  gap: 11px;
+  padding: 16px;
+  border: 1px solid rgba(177, 211, 221, 0.14);
+  border-radius: 4px;
+  background: linear-gradient(145deg, rgba(15, 23, 29, 0.88), rgba(9, 15, 20, 0.78));
+}
+.editor-head { gap: 10px; align-items: stretch; }
+#note-title { min-height: 42px; padding: 10px 12px; font-size: 15px; font-weight: 600; }
+#note-content {
+  min-height: 230px;
+  padding: 14px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.editor-actions { align-items: center; }
+.editor-actions button,
+.notes-ai .ai-btn { min-height: 34px; border-radius: 4px; }
+.note-meta { padding-top: 9px; font-size: 9px; }
+.notes-ai {
+  margin-top: 3px;
+  padding-top: 12px;
+  border-top-color: rgba(177, 211, 221, 0.12);
+}
+.notes-ai .block-head { color: var(--muted); font-size: 9px; letter-spacing: 0.14em; }
+.ai-btns { gap: 7px; }
+.notes-ai .ai-btn {
+  padding: 7px 10px;
+  border-color: rgba(177, 211, 221, 0.13);
+  background: rgba(5, 11, 15, 0.65);
+  font-size: 10px;
+}
+.notes-ai .ai-btn:hover { background: rgba(var(--accent-rgb), 0.08); }
+.ai-result { border-radius: 4px; }
+.notes-toast { border-radius: 4px; }
+
+@media (max-width: 760px) {
+  .notes-page { min-height: calc(100% - 76px); }
+  .notes-toolbar { align-items: stretch; }
+  .notes-search { flex-basis: 100%; }
+  .notes-split { grid-template-columns: minmax(0, 1fr); }
+  .notes-list-wrap { min-height: 140px; max-height: 200px; }
+  .notes-editor-wrap { min-height: 300px; }
+  .editor-head { flex-direction: column; }
+  .editor-actions { flex-wrap: wrap; }
+}
