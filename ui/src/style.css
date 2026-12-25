@@ -1838,3 +1838,100 @@ html.animations-off *::after {
 :root[data-theme="light"] #clock-time {
   color: var(--ink);
 }
+
+/* ------------------------------------------------------------------ P2 : hologramme */
+.holo-hud {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px 2px 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(8, 18, 30, 0.55);
+  min-width: 0;
+}
+.holo-hud.holo-visible { display: inline-flex; }
+.holo-hud canvas { width: 34px; height: 34px; display: block; flex-shrink: 0; }
+.holo-hud-state {
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.holo-hud.is-listening .holo-hud-state { color: var(--green); }
+.holo-hud.is-speaking .holo-hud-state { color: var(--cyan); }
+.holo-hud.is-paused .holo-hud-state { color: var(--amber); }
+.holo-hud[data-state="error"] .holo-hud-state { color: var(--red); }
+.holo-hud[data-state="thinking"] .holo-hud-state,
+.holo-hud[data-state="transcribing"] .holo-hud-state { color: var(--amber); }
+
+.assistant-holo {
+  position: relative;
+  display: none;
+  width: 100%;
+  height: clamp(170px, 30vh, 300px);
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 50% 45%, rgba(20, 80, 110, 0.24), rgba(4, 10, 18, 0.6) 72%);
+}
+.assistant-holo.holo-visible { display: block; }
+.assistant-holo canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+.assistant-holo-state {
+  position: absolute;
+  top: 10px;
+  left: 13px;
+  font-size: 9.5px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--muted);
+  pointer-events: none;
+}
+.assistant-holo-subtitle {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  max-width: 84%;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(63, 227, 255, 0.28);
+  background: rgba(3, 10, 18, 0.74);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: center;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+.assistant-holo-subtitle.has-subtitle { opacity: 1; }
+
+@media (max-width: 1200px) {
+  .holo-hud-state { display: none; }
+  .holo-hud { padding: 2px; border-radius: 50%; }
+}
+@media (max-height: 720px) {
+  .assistant-holo { height: 150px; }
+}
+
+:root[data-theme="light"] .holo-hud {
+  background: rgba(255, 255, 255, 0.85);
+}
+:root[data-theme="light"] .assistant-holo {
+  background: radial-gradient(ellipse at 50% 45%, rgba(63, 227, 255, 0.14), rgba(238, 247, 255, 0.9) 72%);
+}
+:root[data-theme="light"] .assistant-holo-subtitle {
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--ink);
+}

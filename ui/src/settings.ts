@@ -344,6 +344,7 @@ export function createSettings(container: HTMLElement, opts: SettingsOptions): S
     const themeSel = document.getElementById("s-theme") as HTMLSelectElement | null;
     setSelect(themeSel, appearance.theme === "light" ? "light" : "dark", "dark");
     setCheck("s-anim", appearance.animations !== false);
+    setCheck("s-holo", appearance.hologram !== false);
 
     setCheck("s-screen", Boolean(screen.enabled));
     const maxInput = document.getElementById("s-screen-max") as HTMLInputElement | null;
@@ -425,6 +426,7 @@ export function createSettings(container: HTMLElement, opts: SettingsOptions): S
     const appearancePatch = {
       theme,
       animations: isCheck("s-anim"),
+      hologram: isCheck("s-holo"),
     };
 
     const screenPatch = {

@@ -69,6 +69,29 @@ def test_b4_spontaneous_default_and_prefs_migration(tmp_path, monkeypatch):
     assert written["prefs_version"] == 1
 
 
+def test_voice_level_published_around_tts():
+    settings = Settings(audio=AudioSettings(voice_answers=True))
+    svc, bus, _ = _voice(settings)
+
+    class _FakeTTS:
+        available = True
+
+        def speak(self, text, should_stop=None, on_level=None):
+            if on_level is not None:
+                on_level(0.2)
+                on_level(0.8)
+            return 0.1
+
+    svc.tts = _FakeTTS()
+    run(svc.speak_reply("Bonjour. Ça va ?"))
+    levels = [e for e in bus.events if e.get("type") == "voice_level"]
+    assert levels, "voice_level doit être publié pendant la parole"
+    assert levels[-1]["level"] == 0.0
+    assert all(0.0 <= e["level"] <= 1.0 for e in levels)
+    sentences = [e["text"] for e in bus.events if e.get("type") == "assistant_speech_sentence"]
+    assert sentences == ["Bonjour.", "Ça va ?"]
+
+
 # ---------------------------------------------------------------------------
 # B1 — silence ~1,2 s réglable, durée max 60 s, VAD calibré
 # ---------------------------------------------------------------------------

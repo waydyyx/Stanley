@@ -433,6 +433,14 @@ class VoiceService:
         parts = [p.strip() for p in _re.split(r"(?<=[.!?…])\s+", clean) if p.strip()]
         return parts or [clean]
 
+    def _publish_voice_level(self, level: float) -> None:
+        """Publie l'enveloppe vocale TTS réelle (0..1) pour l'hologramme."""
+        try:
+            value = max(0.0, min(1.0, float(level)))
+        except (TypeError, ValueError):
+            value = 0.0
+        self._bus.publish({"type": "voice_level", "level": round(value, 3), "state": "speaking"})
+
     async def speak_reply(self, text: str) -> None:
         if not self.tts.available:
             return
@@ -441,6 +449,19 @@ class VoiceService:
         loop = asyncio.get_running_loop()
         exp = self._settings_provider().experience
         sentences = self._split_sentences(text) if exp.voice_progressive else [text]
+        last_level_at = 0.0
+
+        def on_level(level: float) -> None:
+            nonlocal last_level_at
+            now = time.perf_counter()
+            if level > 0.0 and now - last_level_at < 0.035:
+                return
+            last_level_at = now
+            try:
+                loop.call_soon_threadsafe(self._publish_voice_level, level)
+            except RuntimeError:
+                pass
+
         try:
             for idx, sentence in enumerate(sentences):
                 if self._speech_interrupted:
@@ -453,8 +474,15 @@ class VoiceService:
                         "text": sentence,
                     }
                 )
-                await loop.run_in_executor(None, self.tts.speak, sentence)
+                await loop.run_in_executor(
+                    None,
+                    self.tts.speak,
+                    sentence,
+                    lambda: self._speech_interrupted,
+                    on_level,
+                )
         finally:
+            self._publish_voice_level(0.0)
             if self.state == "speaking":
                 self._set_state("idle")
 

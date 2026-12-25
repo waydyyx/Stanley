@@ -179,6 +179,7 @@ class AppearanceSettings(BaseModel):
     theme: Literal["dark", "light"] = "dark"
     accent: str = "#3fe3ff"
     animations: bool = True
+    hologram: bool = True
 
 
 class Scene3DSettings(BaseModel):

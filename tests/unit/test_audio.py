@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from stanley.audio.audio_utils import float_to_pcm16, resample, rms, wav_bytes
-from stanley.audio.tts import split_sentences
+from stanley.audio.tts import audio_envelope, split_sentences
 from stanley.audio.wakeword import text_contains_wake
 
 
@@ -86,3 +86,23 @@ def test_wake_detector_off():
     assert not det.enabled
     assert not det.feed(np.zeros(1600, dtype=np.float32))
     det.close()
+
+
+def test_audio_envelope_tts_normalisee():
+    rate = 22050
+    hop = int(rate * 0.02)
+    audio = np.concatenate(
+        [
+            np.zeros(hop, dtype=np.float32),
+            np.full(hop, 0.5, dtype=np.float32),
+            np.full(hop, 0.25, dtype=np.float32),
+        ]
+    )
+    env = audio_envelope(audio, rate, frame_s=0.02)
+    assert len(env) == 3
+    assert env[0] == 0.0
+    assert env[1] == 1.0
+    assert 0.45 < env[2] < 0.55
+    assert all(0.0 <= v <= 1.0 for v in env)
+    assert audio_envelope(np.zeros(0, dtype=np.float32), rate) == []
+    assert audio_envelope(np.zeros(64, dtype=np.float32), rate) == [0.0]

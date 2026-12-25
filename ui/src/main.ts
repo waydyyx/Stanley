@@ -4,6 +4,7 @@ import { createNotes } from "./notes";
 import { createScene3D, Scene3DApi } from "./scene3d";
 import { createSettings, formatSettingsError } from "./settings";
 import { createAssistant } from "./assistant";
+import { createHologram, type HologramController } from "./hologram";
 
 // ---------------------------------------------------------------------------
 // Types des messages serveur
@@ -245,6 +246,7 @@ let notesMod: any = null;
 let scene3dMod: any = null;
 let settingsMod: any = null;
 let assistantMod: any = null;
+let holoMod: HologramController | null = null;
 
 // ---------------------------------------------------------------------------
 // Construction du menu & des doigts
@@ -524,6 +526,7 @@ function updateVuMeter(level: number): void {
   const pct = Math.max(0, Math.min(100, level * 400));
   vuFill.style.width = `${pct}%`;
   vuFill.classList.toggle("active", pct > 15);
+  holoMod?.setMicLevel(level);
 }
 
 function applySnapshot(s: Snapshot): void {
@@ -810,10 +813,11 @@ function closeSettingsModal(): void {
   settingsModal.classList.remove("open");
 }
 
-function applyAppearance(appearance?: { theme?: string; animations?: boolean }): void {
+function applyAppearance(appearance?: { theme?: string; animations?: boolean; hologram?: boolean }): void {
   const root = document.documentElement;
   root.dataset.theme = appearance?.theme === "light" ? "light" : "dark";
   root.classList.toggle("animations-off", appearance?.animations === false);
+  holoMod?.setEnabled(appearance?.hologram !== false);
 }
 
 interface ScreenStatus {
@@ -1010,6 +1014,9 @@ function handleHello(msg: ServerMessage): void {
 
 function setVoiceState(state: string, extra?: any): void {
   voiceState = state;
+  holoMod?.setState(state);
+  holoMod?.setPaused(Boolean(extra?.paused));
+  if (state !== "speaking") holoMod?.setSubtitle("");
   const vs = document.getElementById("voice-state");
   const vt = document.getElementById("voice-state-text");
   const vsPage = document.getElementById("voice-state-page");
@@ -1059,6 +1066,12 @@ function handleMessage(msg: ServerMessage): void {
       break;
     case "voice_state":
       setVoiceState(String((msg as any).state ?? "off"), msg as any);
+      break;
+    case "assistant_speech_sentence":
+      holoMod?.setSubtitle(String(msg.text ?? ""));
+      break;
+    case "voice_level":
+      holoMod?.setLevel(Number(msg.level ?? 0));
       break;
     case "assistant_transcript":
       handleTranscript(msg);
@@ -1573,6 +1586,8 @@ function stopAnchorPoll() {
 // ---------------------------------------------------------------------------
 const bg = initBackground(el<HTMLCanvasElement>("bg"));
 (window as any).bg = bg;
+holoMod = createHologram({ isAssistantPage: () => currentPage === "assistant" });
+holoMod.init();
 buildMenu();
 renderFingers();
 layoutMenu();
