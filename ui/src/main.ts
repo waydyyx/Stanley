@@ -373,6 +373,12 @@ function showPage(id: string): void {
     pagesEl.style.display = "block";
     currentPage = id;
   }
+  document.querySelectorAll<HTMLButtonElement>(".primary-nav-link").forEach((link) => {
+    const active = link.dataset.page === id;
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
   setMenuOpen(false);
   wsSend({ type: "menu_close" });
   logEvent(`MENU : ${id}`, "sel");
@@ -416,6 +422,10 @@ function hidePage(): void {
   pagesEl.style.display = "none";
   document.querySelectorAll<HTMLElement>(".page").forEach((p) => p.classList.add("hidden"));
   currentPage = null;
+  document.querySelectorAll<HTMLButtonElement>(".primary-nav-link").forEach((link) => {
+    link.classList.remove("active");
+    link.removeAttribute("aria-current");
+  });
   if (!menuOpen) {
     const idle = el("idle-hint");
     idle.style.opacity = "1";
@@ -1463,6 +1473,12 @@ memoryClearBtn.addEventListener("click", async () => {
 // ---------------------------------------------------------------------------
 // Pages : boutons retour
 // ---------------------------------------------------------------------------
+document.querySelectorAll<HTMLButtonElement>(".primary-nav-link").forEach((link) => {
+  link.addEventListener("click", () => {
+    const page = link.dataset.page;
+    if (page) showPage(page);
+  });
+});
 el("btn-back-assistant").addEventListener("click", hidePage);
 el("btn-back-notes").addEventListener("click", hidePage);
 el("btn-back-scene").addEventListener("click", hidePage);

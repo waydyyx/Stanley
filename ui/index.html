@@ -13,9 +13,20 @@
           <span class="brand-mark">◈</span>
           <div>
             <div class="brand-name">STANLEY</div>
-            <div class="brand-sub">assistant personnel · local-first</div>
+            <div class="brand-sub">assistant · local-first</div>
           </div>
         </div>
+        <nav class="primary-nav" aria-label="Espaces Stanley">
+          <button type="button" class="primary-nav-link" data-page="assistant" aria-controls="page-assistant">
+            <span class="nav-index">01</span><span>Assistant</span>
+          </button>
+          <button type="button" class="primary-nav-link" data-page="notes" aria-controls="page-notes">
+            <span class="nav-index">02</span><span>Notes</span>
+          </button>
+          <button type="button" class="primary-nav-link" data-page="scene" aria-controls="page-scene">
+            <span class="nav-index">03</span><span>Scène 3D</span>
+          </button>
+        </nav>
         <div id="holo-hud" class="holo-hud" aria-hidden="true" data-state="off">
           <canvas id="holo-hud-canvas"></canvas>
           <span id="holo-hud-state" class="holo-hud-state">hors ligne</span>
@@ -39,12 +50,15 @@
 
       <main class="main">
         <section class="stage" id="stage">
+          <div class="stage-wordmark" aria-hidden="true">STANLEY</div>
           <div class="idle-hint" id="idle-hint">
-            <div class="hint-icon">✋</div>
+            <div class="hint-kicker"><span class="hint-index">01</span> Interaction par gestes</div>
             <h2>Montre ta main ouverte</h2>
-            <p>Paume face à la caméra, à 50–80 cm.<br />Le menu spatial s'ouvre après ~0,2 s.</p>
+            <p>Paume face à la caméra, à 50–80 cm.<br />Le menu spatial s'ouvre en un instant.</p>
             <div class="hint-legend">
-              <span>✊ Poing</span> fermer le menu &nbsp;·&nbsp; <span>🤏 Pincement</span> sélectionner
+              <span><b>Poing</b> fermer le menu</span>
+              <span class="legend-divider" aria-hidden="true"></span>
+              <span><b>Pincement</b> sélectionner</span>
             </div>
           </div>
 
