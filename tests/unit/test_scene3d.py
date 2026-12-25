@@ -126,3 +126,18 @@ def test_scene_store_duplicate():
     d = store.duplicate_object(id=a["id"], offset=[1, 0, 0])
     assert d["ok"]
     assert len(store.get_scene_objects()["objects"]) == 2
+
+
+def test_scene_store_child_primitive_in_group():
+    store = SceneStore()
+    model = store.create_procedural_model("bonhomme", name="bob")
+    group = model["group"]
+    r = store.create_primitive("sphere", name="nez", parent=group["id"], position=[0, 0.2, 0.1])
+    child = r["object"]
+    assert child["parent_id"] == group["id"]
+    objects = store.state()["objects"]
+    assert any(o["id"] == child["id"] and o["parent_id"] == group["id"] for o in objects)
+    assert r["state"]["selected_id"] == child["id"]
+    assert store.delete_object(id=group["id"])["ok"]
+    remaining = store.state()["objects"]
+    assert all(o["id"] != child["id"] for o in remaining)

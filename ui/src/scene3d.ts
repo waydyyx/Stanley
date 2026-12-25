@@ -27,6 +27,28 @@ const PRIMITIVE_SIZES: Record<string, [number, number, number]> = {
   torus: [1, 0.3, 1],
 };
 
+const TREE_STORAGE_KEY = "stanley.scene3d.tree.v1";
+const SHAPE_ICONS: Record<string, string> = {
+  group: "▣",
+  box: "■",
+  sphere: "●",
+  cylinder: "▮",
+  cone: "▲",
+  plane: "▬",
+  torus: "◎",
+  imported: "⬡",
+};
+
+function shapeIcon(kind: string): string {
+  return SHAPE_ICONS[kind] ?? "◇";
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] as string
+  ));
+}
+
 interface Scene3DObject {
   id: number;
   name: string;
@@ -216,6 +238,167 @@ export function createScene3D(
   let anchorObject: THREE.Object3D | null = null;
   let anchorStatus = "searching"; // anchored | uncertain | lost | searching
 
+  // ---------- Arborescence P4 ----------
+  let collapsedTreeIds = new Set<number>();
+  let treeSceneKey = "";
+  let focusedTreeId: number | null = null;
+  let addShapeTargetId: number | null = null;
+  let addMenuBound = false;
+  const treeRowEls = new Map<number, HTMLElement>();
+  const visibleTreeParent = new Map<number, number | null>();
+  let visibleTreeIds: number[] = [];
+
+  function loadTreeCollapsed(sceneKey: string): void {
+    treeSceneKey = sceneKey;
+    const ids = new Set<number>();
+    try {
+      const raw = window.localStorage.getItem(TREE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed[sceneKey] : null;
+        if (Array.isArray(list)) {
+          for (const value of list) {
+            const n = Number(value);
+            if (Number.isInteger(n)) ids.add(n);
+          }
+        }
+      }
+    } catch {
+      /* stockage indisponible ou corrompu */
+    }
+    collapsedTreeIds = ids;
+  }
+
+  function persistTreeCollapsed(): void {
+    if (!treeSceneKey) return;
+    try {
+      let all: Record<string, number[]> = {};
+      try {
+        const raw = window.localStorage.getItem(TREE_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          all = parsed as Record<string, number[]>;
+        }
+      } catch {
+        all = {};
+      }
+      all[treeSceneKey] = Array.from(collapsedTreeIds);
+      const keys = Object.keys(all);
+      for (const stale of keys.slice(0, Math.max(0, keys.length - 24))) delete all[stale];
+      window.localStorage.setItem(TREE_STORAGE_KEY, JSON.stringify(all));
+    } catch {
+      /* stockage indisponible : l'état reste en mémoire */
+    }
+  }
+
+  function setTreeExpanded(id: number, expanded: boolean): void {
+    if (expanded) {
+      if (collapsedTreeIds.delete(id)) persistTreeCollapsed();
+    } else if (!collapsedTreeIds.has(id)) {
+      collapsedTreeIds.add(id);
+      persistTreeCollapsed();
+    }
+  }
+
+  // Déplie les ancêtres (et éventuellement le nœud cible) pour rendre la sélection visible.
+  function expandLineage(id: number | null, includeSelf: boolean): void {
+    const state = lastState;
+    if (id == null || !state) return;
+    const byId = new Map<number, Scene3DObject>();
+    for (const o of state.objects) byId.set(o.id, o);
+    const seen = new Set<number>();
+    let current = byId.get(id);
+    if (current && !includeSelf) {
+      current = current.parent_id != null ? byId.get(current.parent_id) : undefined;
+    }
+    let changed = false;
+    while (current && !seen.has(current.id)) {
+      seen.add(current.id);
+      if (collapsedTreeIds.delete(current.id)) changed = true;
+      current = current.parent_id != null ? byId.get(current.parent_id) : undefined;
+    }
+    if (changed) persistTreeCollapsed();
+  }
+
+  function focusTreeRow(id: number | null): boolean {
+    if (id == null) return false;
+    const el = treeRowEls.get(id);
+    if (!el) return false;
+    for (const [rowId, rowEl] of treeRowEls) rowEl.tabIndex = rowId === id ? 0 : -1;
+    focusedTreeId = id;
+    el.focus();
+    return true;
+  }
+
+  function focusTreeRelative(id: number, delta: number): void {
+    const idx = visibleTreeIds.indexOf(id);
+    if (idx < 0) return;
+    const next = visibleTreeIds[idx + delta];
+    if (next != null) focusTreeRow(next);
+  }
+
+  function hideAddShapeMenu(restoreFocus = false): void {
+    const menu = document.getElementById("scene-add-shape-menu");
+    const wasOpen = Boolean(menu && !menu.hidden);
+    if (menu) menu.hidden = true;
+    const target = addShapeTargetId;
+    addShapeTargetId = null;
+    if (wasOpen && restoreFocus && target != null) focusTreeRow(target);
+  }
+
+  function showAddShapeMenu(anchor: HTMLElement, group: Scene3DObject): void {
+    const menu = document.getElementById("scene-add-shape-menu");
+    if (!menu) return;
+    hideContextMenu();
+    const rect = anchor.getBoundingClientRect();
+    addShapeTargetId = group.id;
+    const title = document.getElementById("scene-add-shape-title");
+    if (title) title.textContent = `Ajouter dans ${group.name}`;
+    menu.hidden = false;
+    const items = menu.querySelectorAll("button[data-kind]").length;
+    const menuWidth = 190;
+    const menuHeight = 38 + items * 31 + 12;
+    const left = Math.max(4, Math.min(rect.left, window.innerWidth - menuWidth - 4));
+    const below = rect.bottom + 4;
+    const top = below + menuHeight <= window.innerHeight - 4
+      ? below
+      : Math.max(4, rect.top - menuHeight - 4);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.querySelector<HTMLButtonElement>("button[data-kind]")?.focus();
+  }
+
+  function bindAddShapeMenu(): void {
+    if (addMenuBound) return;
+    const menu = document.getElementById("scene-add-shape-menu");
+    if (!menu) return;
+    addMenuBound = true;
+    menu.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    for (const btn of menu.querySelectorAll<HTMLButtonElement>("button[data-kind]")) {
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const kind = btn.dataset.kind;
+        const groupId = addShapeTargetId;
+        hideAddShapeMenu(true);
+        if (kind && groupId != null) void addPrimitive(kind, undefined, undefined, groupId);
+      });
+    }
+    menu.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        const items = Array.from(menu.querySelectorAll<HTMLButtonElement>("button[data-kind]"));
+        const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+        if (idx < 0 || !items.length) return;
+        ev.preventDefault();
+        const step = ev.key === "ArrowDown" ? 1 : items.length - 1;
+        items[(idx + step) % items.length].focus();
+      } else if (ev.key === "Tab") {
+        ev.preventDefault();
+        hideAddShapeMenu(true);
+      }
+    });
+  }
+
   // ---------- AR CAM vidéo background ----------
   function startARVideo() {
     if (camImg) return;
@@ -252,6 +435,7 @@ export function createScene3D(
   function init() {
     scene.add(transformControls.getHelper());
     document.getElementById("scene3d-loading")?.remove();
+    bindAddShapeMenu();
     window.addEventListener("resize", onResize);
     if (typeof ResizeObserver !== "undefined") {
       viewportObserver = new ResizeObserver(() => onResize());
@@ -278,6 +462,7 @@ export function createScene3D(
   }
 
   function onResize() {
+    hideAddShapeMenu(false);
     const w = viewportEl.clientWidth || 400;
     const h = viewportEl.clientHeight || 300;
     camera.aspect = w / h;
@@ -333,6 +518,10 @@ export function createScene3D(
     if (grab) return; // pas de reconstruction pendant une prise
     if (rebuilding) return;
     rebuilding = true;
+    const previousSelectedId = selectedId;
+    const nextSceneKey = String(state.scene || "default");
+    const sceneChanged = nextSceneKey !== treeSceneKey;
+    if (sceneChanged) loadTreeCollapsed(nextSceneKey);
     lastState = state;
     try {
       currentMode = state.mode || currentMode;
@@ -353,25 +542,38 @@ export function createScene3D(
       const roots: Scene3DObject[] = [];
       const byId = new Map<number, Scene3DObject>();
       for (const o of state.objects) byId.set(o.id, o);
+      const childrenByParent = new Map<number, Scene3DObject[]>();
       for (const o of state.objects) {
-        if (!o.parent_id) roots.push(o);
+        const pid = o.parent_id;
+        if (pid != null && pid !== o.id && byId.has(pid)) {
+          const list = childrenByParent.get(pid);
+          if (list) list.push(o);
+          else childrenByParent.set(pid, [o]);
+        } else {
+          roots.push(o);
+        }
       }
 
+      const added = new Set<number>();
       function add(obj: Scene3DObject, parent?: THREE.Object3D) {
+        if (added.has(obj.id)) return;
+        added.add(obj.id);
         const mesh = buildMesh(obj);
         if (!mesh) return;
         const host = parent ?? scene;
         host.add(mesh);
         objectsMap.set(obj.id, mesh);
-        const children = state.objects.filter(c => c.parent_id === obj.id);
-        for (const ch of children) add(ch, mesh);
+        for (const ch of childrenByParent.get(obj.id) ?? []) add(ch, mesh);
       }
       for (const o of roots) add(o);
+      // Objets orphelins ou cycles de parent_id : rendus à la racine, sans boucle infinie.
+      for (const o of state.objects) if (!added.has(o.id)) add(o);
 
       // Sélection
       if (state.selected_id != null && objectsMap.has(state.selected_id)) {
         selectedId = state.selected_id;
-        const target = objectsMap.get(state.selected_id)!;
+        if (selectedId !== previousSelectedId || sceneChanged) expandLineage(selectedId, false);
+        const target = objectsMap.get(selectedId)!;
         transformControls.attach(target);
         if (opts.onSelect) opts.onSelect(selectedId);
       } else {
@@ -394,6 +596,7 @@ export function createScene3D(
   function selectObject(id: number | null) {
     selectedId = id;
     if (id != null && objectsMap.has(id)) {
+      expandLineage(id, false);
       const target = objectsMap.get(id)!;
       transformControls.attach(target);
     } else {
@@ -407,27 +610,186 @@ export function createScene3D(
     const state = lastState;
     const hierarchy = document.getElementById("scene-hierarchy");
     if (hierarchy && state) {
+      const hadTreeFocus = hierarchy.contains(document.activeElement);
       hierarchy.innerHTML = "";
+      treeRowEls.clear();
+      visibleTreeParent.clear();
+      visibleTreeIds = [];
       if (!state.objects.length) {
         const empty = document.createElement("div");
         empty.className = "hier-empty";
         empty.textContent = "Scène vide";
         hierarchy.appendChild(empty);
       }
+
+      const byId = new Map<number, Scene3DObject>();
+      for (const o of state.objects) byId.set(o.id, o);
+      const childrenByParent = new Map<number, Scene3DObject[]>();
+      const roots: Scene3DObject[] = [];
       for (const o of state.objects) {
-        const row = document.createElement("button");
-        row.type = "button";
-        row.className = "hier-item" + (o.id === selectedId ? " selected" : "");
-        row.dataset.id = String(o.id);
-        row.innerHTML = `<span class="hier-kind">${o.kind}</span><span>${o.name}</span>`;
-        row.addEventListener("click", () => selectObject(o.id));
+        const pid = o.parent_id;
+        if (pid != null && pid !== o.id && byId.has(pid)) {
+          const list = childrenByParent.get(pid);
+          if (list) list.push(o);
+          else childrenByParent.set(pid, [o]);
+        } else {
+          roots.push(o);
+        }
+      }
+
+      const rendered = new Set<number>();
+      const renderNode = (obj: Scene3DObject, depth: number, parentId: number | null): void => {
+        if (rendered.has(obj.id)) return;
+        rendered.add(obj.id);
+        const childNodes = (childrenByParent.get(obj.id) ?? []).filter((c) => !rendered.has(c.id));
+        const hasChildren = childNodes.length > 0;
+        const expanded = hasChildren && !collapsedTreeIds.has(obj.id);
+        const row = document.createElement("div");
+        row.className = "hier-item" + (obj.id === selectedId ? " selected" : "") + (obj.kind === "group" ? " is-group" : "");
+        row.dataset.id = String(obj.id);
+        row.dataset.kind = obj.kind;
+        row.setAttribute("role", "treeitem");
+        row.setAttribute("aria-level", String(depth + 1));
+        row.setAttribute("aria-selected", String(obj.id === selectedId));
+        if (hasChildren) row.setAttribute("aria-expanded", String(expanded));
+        row.style.setProperty("--depth", String(Math.min(depth, 10)));
+        row.tabIndex = -1;
+
+        if (hasChildren) {
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "hier-toggle";
+          toggle.setAttribute("aria-label", `${expanded ? "Replier" : "Déplier"} ${obj.name}`);
+          toggle.title = expanded ? "Replier le groupe" : "Déplier le groupe";
+          toggle.textContent = expanded ? "▾" : "▸";
+          toggle.tabIndex = 0;
+          toggle.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            hideAddShapeMenu(false);
+            setTreeExpanded(obj.id, !expanded);
+            updateSelectionUI();
+            focusTreeRow(obj.id);
+          });
+          row.appendChild(toggle);
+        } else {
+          const spacer = document.createElement("span");
+          spacer.className = "hier-toggle-spacer";
+          spacer.setAttribute("aria-hidden", "true");
+          row.appendChild(spacer);
+        }
+
+        const icon = document.createElement("span");
+        icon.className = "hier-icon";
+        icon.setAttribute("aria-hidden", "true");
+        icon.textContent = shapeIcon(obj.kind);
+        row.appendChild(icon);
+
+        const name = document.createElement("span");
+        name.className = "hier-name";
+        name.textContent = obj.name;
+        row.appendChild(name);
+
+        if (obj.kind === "group") {
+          const add = document.createElement("button");
+          add.type = "button";
+          add.className = "hier-add";
+          add.setAttribute("aria-label", `Ajouter une forme dans ${obj.name}`);
+          add.title = "Ajouter une forme dans ce groupe";
+          add.textContent = "+";
+          add.tabIndex = 0;
+          add.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            showAddShapeMenu(add, obj);
+          });
+          row.appendChild(add);
+        }
+
+        row.addEventListener("click", () => selectObject(obj.id));
         row.addEventListener("contextmenu", (ev) => {
           ev.preventDefault();
-          selectObject(o.id);
-          showContextMenu(ev.clientX, ev.clientY, o.id);
+          selectObject(obj.id);
+          showContextMenu(ev.clientX, ev.clientY, obj.id);
         });
+        row.addEventListener("focus", () => {
+          focusedTreeId = obj.id;
+          for (const [rowId, rowEl] of treeRowEls) rowEl.tabIndex = rowId === obj.id ? 0 : -1;
+        });
+        row.addEventListener("keydown", (ev) => {
+          if (ev.target !== row) return;
+          switch (ev.key) {
+            case "ArrowDown":
+              ev.preventDefault();
+              focusTreeRelative(obj.id, 1);
+              break;
+            case "ArrowUp":
+              ev.preventDefault();
+              focusTreeRelative(obj.id, -1);
+              break;
+            case "Home":
+              ev.preventDefault();
+              if (visibleTreeIds.length) focusTreeRow(visibleTreeIds[0]);
+              break;
+            case "End":
+              ev.preventDefault();
+              if (visibleTreeIds.length) focusTreeRow(visibleTreeIds[visibleTreeIds.length - 1]);
+              break;
+            case "Enter":
+            case " ":
+              ev.preventDefault();
+              selectObject(obj.id);
+              focusTreeRow(obj.id);
+              break;
+            case "ArrowRight": {
+              ev.preventDefault();
+              if (!hasChildren) break;
+              if (!expanded) {
+                setTreeExpanded(obj.id, true);
+                updateSelectionUI();
+                focusTreeRow(obj.id);
+              } else {
+                const idx = visibleTreeIds.indexOf(obj.id);
+                const next = visibleTreeIds[idx + 1];
+                if (next != null && visibleTreeParent.get(next) === obj.id) focusTreeRow(next);
+              }
+              break;
+            }
+            case "ArrowLeft": {
+              ev.preventDefault();
+              if (hasChildren && expanded) {
+                setTreeExpanded(obj.id, false);
+                updateSelectionUI();
+                focusTreeRow(obj.id);
+              } else {
+                const parent = visibleTreeParent.get(obj.id);
+                if (parent != null) focusTreeRow(parent);
+              }
+              break;
+            }
+          }
+        });
+
+        treeRowEls.set(obj.id, row);
+        visibleTreeIds.push(obj.id);
+        visibleTreeParent.set(obj.id, parentId);
         hierarchy.appendChild(row);
-      }
+        if (expanded) {
+          for (const child of childNodes) renderNode(child, depth + 1, obj.id);
+        }
+      };
+
+      for (const rootObj of roots) renderNode(rootObj, 0, null);
+      // Cycles ou parents invalides : rendus à la racine sans disparaître ni boucler.
+      for (const o of state.objects) if (!rendered.has(o.id)) renderNode(o, 0, null);
+
+      const tabStop = focusedTreeId != null && treeRowEls.has(focusedTreeId)
+        ? focusedTreeId
+        : selectedId != null && treeRowEls.has(selectedId)
+          ? selectedId
+          : visibleTreeIds[0] ?? null;
+      for (const [rowId, rowEl] of treeRowEls) rowEl.tabIndex = rowId === tabStop ? 0 : -1;
+      if (hadTreeFocus && tabStop != null) treeRowEls.get(tabStop)?.focus({ preventScroll: true });
     }
     const props = document.getElementById("scene-properties");
     if (props) {
@@ -438,14 +800,18 @@ export function createScene3D(
         const pos = obj.position.map((v) => v.toFixed(2)).join(", ");
         const rot = obj.rotation.map((v) => Math.round(v)).join(", ");
         const scl = obj.scale.map((v) => v.toFixed(2)).join(", ");
+        const rawColor = String(obj.material?.color || "");
+        const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : "#3fe3ff";
+        const name = escapeHtml(obj.name);
+        const kind = escapeHtml(obj.kind);
         props.innerHTML = `
-          <div class="prop-row"><span>Nom</span><b>${obj.name}</b></div>
-          <div class="prop-row"><span>Type</span><b>${obj.kind}</b></div>
+          <div class="prop-row"><span>Nom</span><b>${name}</b></div>
+          <div class="prop-row"><span>Type</span><b>${kind}</b></div>
           <div class="prop-row"><span>ID</span><b>${obj.id}</b></div>
           <div class="prop-row"><span>Position</span><b>${pos}</b></div>
           <div class="prop-row"><span>Rotation (°)</span><b>${rot}</b></div>
           <div class="prop-row"><span>Échelle</span><b>${scl}</b></div>
-          <div class="prop-row"><span>Couleur</span><b><i class="prop-swatch" style="background:${obj.material?.color || "#3fe3ff"}"></i>${obj.material?.color || "–"}</b></div>
+          <div class="prop-row"><span>Couleur</span><b><i class="prop-swatch" style="background:${color}"></i>${rawColor ? escapeHtml(rawColor) : "–"}</b></div>
           <button id="btn-prop-delete" class="ghost danger small">🗑 Supprimer cet objet</button>`;
         document.getElementById("btn-prop-delete")?.addEventListener("click", () => { void deleteSelected(); });
       }
@@ -454,6 +820,7 @@ export function createScene3D(
   }
 
   function showContextMenu(x: number, y: number, id: number | null) {
+    hideAddShapeMenu(false);
     const menu = document.getElementById("scene-context-menu");
     if (!menu) return;
     contextTargetId = id;
@@ -493,6 +860,20 @@ export function createScene3D(
   document.addEventListener("click", (ev) => {
     const menu = document.getElementById("scene-context-menu");
     if (menu && !menu.contains(ev.target as Node)) hideContextMenu();
+    const addMenu = document.getElementById("scene-add-shape-menu");
+    if (addMenu && !addMenu.hidden && !addMenu.contains(ev.target as Node)) hideAddShapeMenu(false);
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    const addMenu = document.getElementById("scene-add-shape-menu");
+    const contextMenu = document.getElementById("scene-context-menu");
+    const addOpen = Boolean(addMenu && !addMenu.hidden);
+    const contextOpen = Boolean(contextMenu && !contextMenu.hidden);
+    if (!addOpen && !contextOpen) return;
+    if (addOpen) hideAddShapeMenu(true);
+    if (contextOpen) hideContextMenu();
+    ev.preventDefault();
+    ev.stopPropagation();
   });
   document.getElementById("scene-ctx-delete")?.addEventListener("click", () => {
     const id = contextTargetId ?? selectedId;
@@ -670,16 +1051,21 @@ export function createScene3D(
   }
 
   // ---------- Actions ----------
-  async function addPrimitive(kind: string, name?: string, color?: string) {
+  async function addPrimitive(kind: string, name?: string, color?: string, parentId?: number | null) {
     if (!api) return;
     try {
-      const r = await api.post("/api/scene3d/objects", {
+      const payload: Record<string, any> = {
         kind, name, color,
-        position: [0, 0.5, -1],
+        position: parentId != null ? [0, 0.5, 0] : [0, 0.5, -1],
         scale: [1, 1, 1],
         size: PRIMITIVE_SIZES[kind] || [1, 1, 1],
-      });
-      if (r.ok && opts.onObjectAdded) opts.onObjectAdded();
+      };
+      if (parentId != null) payload.parent = parentId;
+      const r = await api.post("/api/scene3d/objects", payload);
+      if (r.ok) {
+        if (parentId != null) expandLineage(parentId, true);
+        if (opts.onObjectAdded) opts.onObjectAdded();
+      }
     } catch (e) { console.warn("addPrimitive", e); }
   }
 

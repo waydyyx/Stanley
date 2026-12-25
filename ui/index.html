@@ -205,7 +205,7 @@
                         <div class="block-head"><span>Hiérarchie</span></div>
                         <button type="button" class="scene-panel-collapse" id="btn-scene-left-collapse" aria-controls="scene-left-body" aria-expanded="true" title="Réduire en rail">◀</button>
                       </div>
-                      <div id="scene-hierarchy" class="scene-hierarchy"></div>
+                      <div id="scene-hierarchy" class="scene-hierarchy" role="tree" aria-label="Hiérarchie de la scène"></div>
                       <div class="block-head" style="margin-top:10px;"><span>Bibliothèque</span></div>
                       <div id="scene-library-list" class="scene-library"></div>
                     </div>
@@ -220,6 +220,15 @@
                       <div id="scene-trash" class="scene-trash" title="Corbeille — glisser un objet ici">🗑 Corbeille</div>
                       <div id="scene-context-menu" class="scene-context-menu" hidden>
                         <button id="scene-ctx-delete">Supprimer l'objet</button>
+                      </div>
+                      <div id="scene-add-shape-menu" class="scene-add-menu" role="menu" aria-label="Ajouter une forme dans le groupe" hidden>
+                        <div id="scene-add-shape-title" class="scene-add-menu-title">Ajouter une forme</div>
+                        <button type="button" role="menuitem" data-kind="box"><span class="menu-icon" aria-hidden="true">■</span>Cube</button>
+                        <button type="button" role="menuitem" data-kind="sphere"><span class="menu-icon" aria-hidden="true">●</span>Sphère</button>
+                        <button type="button" role="menuitem" data-kind="cylinder"><span class="menu-icon" aria-hidden="true">▮</span>Cylindre</button>
+                        <button type="button" role="menuitem" data-kind="cone"><span class="menu-icon" aria-hidden="true">▲</span>Cône</button>
+                        <button type="button" role="menuitem" data-kind="plane"><span class="menu-icon" aria-hidden="true">▬</span>Plan</button>
+                        <button type="button" role="menuitem" data-kind="torus"><span class="menu-icon" aria-hidden="true">◎</span>Tore</button>
                       </div>
                       <div id="scene3d-loading" class="scene3d-loading">Chargement de l'éditeur 3D…</div>
                     </div>
