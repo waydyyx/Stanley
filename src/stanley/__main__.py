@@ -61,6 +61,13 @@ def main(argv: list[str] | None = None) -> int:
             while thread.is_alive():
                 time.sleep(0.3)
         else:
+            import os
+
+            # Évite l'écran noir de WebView2 sur certains pilotes graphiques.
+            os.environ.setdefault(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--disable-gpu-compositing --disable-features=CalculateNativeWinOcclusion",
+            )
             import webview
 
             webview.create_window(
