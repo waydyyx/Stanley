@@ -380,6 +380,7 @@ function showPage(id: string): void {
     else link.removeAttribute("aria-current");
   });
   setMenuOpen(false);
+  stage.classList.toggle("page-open", currentPage !== null);
   wsSend({ type: "menu_close" });
   logEvent(`MENU : ${id}`, "sel");
 
@@ -422,6 +423,7 @@ function hidePage(): void {
   pagesEl.style.display = "none";
   document.querySelectorAll<HTMLElement>(".page").forEach((p) => p.classList.add("hidden"));
   currentPage = null;
+  stage.classList.remove("page-open");
   document.querySelectorAll<HTMLButtonElement>(".primary-nav-link").forEach((link) => {
     link.classList.remove("active");
     link.removeAttribute("aria-current");

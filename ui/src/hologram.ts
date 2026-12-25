@@ -22,12 +22,12 @@ export type HologramController = {
 type Palette = { rgb: [number, number, number]; label: string };
 
 const PALETTES: Record<string, Palette> = {
-  off: { rgb: [122, 148, 170], label: "hors ligne" },
-  idle: { rgb: [197, 194, 77], label: "veille" },
-  listening: { rgb: [167, 189, 123], label: "écoute" },
-  transcribing: { rgb: [197, 163, 102], label: "transcription" },
-  thinking: { rgb: [197, 163, 102], label: "réflexion" },
-  speaking: { rgb: [207, 203, 105], label: "parole" },
+  off: { rgb: [119, 147, 161], label: "hors ligne" },
+  idle: { rgb: [100, 193, 221], label: "veille" },
+  listening: { rgb: [116, 210, 235], label: "écoute" },
+  transcribing: { rgb: [93, 179, 207], label: "transcription" },
+  thinking: { rgb: [93, 179, 207], label: "réflexion" },
+  speaking: { rgb: [157, 229, 246], label: "parole" },
   error: { rgb: [255, 109, 122], label: "erreur" },
 };
 
@@ -84,6 +84,9 @@ export function createHologram(opts: { isAssistantPage: () => boolean }): Hologr
     if (hs) hs.textContent = label;
     const ms = mainStateEl();
     if (ms) ms.textContent = label;
+    const stage = document.getElementById("stage");
+    stage?.classList.toggle("voice-speaking", state === "speaking" && !paused);
+    stage?.classList.toggle("voice-listening", state === "listening" && !paused);
     const hud = document.getElementById("holo-hud");
     if (hud) {
       hud.classList.toggle("is-speaking", state === "speaking" && !paused);

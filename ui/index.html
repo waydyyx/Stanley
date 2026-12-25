@@ -51,6 +51,13 @@
       <main class="main">
         <section class="stage" id="stage">
           <div class="stage-wordmark" aria-hidden="true">STANLEY</div>
+          <div class="stage-orb" aria-hidden="true">
+            <span class="orb-ring orb-ring-a"></span>
+            <span class="orb-ring orb-ring-b"></span>
+            <span class="orb-ring orb-ring-c"></span>
+            <span class="orb-core"></span>
+            <span class="orb-particle"></span>
+          </div>
           <div class="idle-hint" id="idle-hint">
             <div class="hint-kicker"><span class="hint-index">01</span> Interaction par gestes</div>
             <h2>Montre ta main ouverte</h2>
@@ -73,6 +80,17 @@
             <div class="cursor-dot"></div>
           </div>
           <div class="toast" id="toast"></div>
+          <nav class="stage-route-strip" aria-label="Explorer Stanley">
+            <button type="button" class="primary-nav-link stage-route stage-route-featured" data-page="assistant" aria-controls="page-assistant">
+              <span class="stage-route-index">01</span><span class="stage-route-copy"><strong>Assistant vocal</strong><small>VOIX · ACTIONS</small></span><span class="stage-route-arrow" aria-hidden="true">↗</span>
+            </button>
+            <button type="button" class="primary-nav-link stage-route" data-page="notes" aria-controls="page-notes">
+              <span class="stage-route-index">02</span><span class="stage-route-copy"><strong>Notes</strong><small>MÉMOIRE</small></span>
+            </button>
+            <button type="button" class="primary-nav-link stage-route" data-page="scene" aria-controls="page-scene">
+              <span class="stage-route-index">03</span><span class="stage-route-copy"><strong>Scène 3D</strong><small>OBJETS · ESPACE</small></span>
+            </button>
+          </nav>
 
           <!-- Pages des menus (affichées quand on sélectionne un item) -->
           <div id="pages" class="pages">
@@ -81,6 +99,13 @@
             <section id="page-assistant" class="page hidden">
               <button class="page-back" id="btn-back-assistant">← Retour</button>
               <div class="page-title">Assistant vocal</div>
+              <div class="assistant-hero-visual" aria-hidden="true">
+                <div id="assistant-holo" class="assistant-holo" aria-hidden="true">
+                  <canvas id="assistant-holo-canvas"></canvas>
+                  <div id="assistant-holo-state" class="assistant-holo-state">veille</div>
+                  <div id="assistant-holo-subtitle" class="assistant-holo-subtitle" aria-live="polite"></div>
+                </div>
+              </div>
               <div class="block voice-block assistant-page">
                 <div class="voice-state-row">
                   <div class="voice-state" id="voice-state-page">
@@ -94,11 +119,6 @@
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
                     </button>
                   </div>
-                </div>
-                <div id="assistant-holo" class="assistant-holo" aria-hidden="true">
-                  <canvas id="assistant-holo-canvas"></canvas>
-                  <div id="assistant-holo-state" class="assistant-holo-state">veille</div>
-                  <div id="assistant-holo-subtitle" class="assistant-holo-subtitle" aria-live="polite"></div>
                 </div>
                 <div class="chat-log" id="chat-log-page"></div>
                 <div id="history-panel-page" class="history-panel hidden">
