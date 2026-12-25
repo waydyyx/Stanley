@@ -292,6 +292,7 @@ class AppRuntime:
 
     def apply_settings(self, new_settings: Settings) -> Settings:
         audio_changed = new_settings.audio != self.settings.audio
+        vision_changed = new_settings.vision != self.settings.vision
         save_settings(new_settings)
         self.settings = new_settings
         apply_ai_settings(new_settings.ai)
@@ -303,8 +304,11 @@ class AppRuntime:
             pass
         if not new_settings.screen.enabled:
             self.screen.stop_session()
-        self.logger.info("Préférences enregistrées, redémarrage de la vision")
-        self.vision.restart()
+        if vision_changed:
+            self.logger.info("Préférences enregistrées, redémarrage de la vision")
+            self.vision.restart()
+        else:
+            self.logger.info("Préférences enregistrées")
         if audio_changed:
             self.restart_voice()
         return self.settings

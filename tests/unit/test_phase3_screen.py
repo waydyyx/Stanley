@@ -104,6 +104,20 @@ def test_screen_session_limited_in_time_and_stopped(tmp_path):
     assert stopped["active"] is False
 
 
+def test_screen_status_auto_expires_session(tmp_path):
+    _, _, _, observer, calls = _make(tmp_path)
+    observer.start_session(max_s=5, consent_confirmed=True)
+    observer._session_started -= 10
+    st = observer.status()
+    assert st["active"] is False
+    assert st["paused"] is False
+    assert st["session_remaining_s"] == 0.0
+    assert calls == []
+    # Une nouvelle session explicite reste possible après expiration.
+    state = observer.start_session(max_s=5, consent_confirmed=True)
+    assert state["active"] is True
+
+
 def test_screen_online_requires_allow_online_and_explicit_consent(tmp_path):
     cfg, consent, _, observer, calls = _make(tmp_path)
     with pytest.raises(ScreenObservationError) as exc:

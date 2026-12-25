@@ -2,7 +2,7 @@ import "./style.css";
 import { initBackground } from "./bg";
 import { createNotes } from "./notes";
 import { createScene3D, Scene3DApi } from "./scene3d";
-import { createSettings } from "./settings";
+import { createSettings, formatSettingsError } from "./settings";
 import { createAssistant } from "./assistant";
 
 // ---------------------------------------------------------------------------
@@ -648,8 +648,16 @@ async function apiJson(path: string, opts: { method?: string; body?: any } = {})
     headers: opts.body ? { "Content-Type": "application/json" } : {},
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-  return res.json();
+  const text = await res.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch { /* réponse non JSON */ }
+  if (!res.ok) {
+    const raw = data && typeof data === "object" ? data.error ?? data.detail ?? JSON.stringify(data) : text;
+    throw new Error(typeof raw === "string" ? raw : String(raw || res.status));
+  }
+  return data;
 }
 
 function notesApi(): any {
@@ -736,13 +744,13 @@ function fillDeviceSelect(select: HTMLSelectElement, devices: AudioDevice[], cur
   else select.value = String(current);
 }
 
-async function openSettingsModal(): Promise<void> {
+async function openSettingsModal(tabId?: string | Event): Promise<void> {
   if (!settingsMod) {
     const post = (path: string, body?: unknown) => apiJson(path, { method: "POST", body });
     const del = (path: string) => apiJson(path, { method: "DELETE" });
     settingsMod = createSettings(settingsModal, {
       api: {
-        secretsStatus: async () => ((await apiJson("/api/settings/secrets")) as any).secrets ?? {},
+        secretsStatus: () => apiJson("/api/settings/secrets"),
         secretsSet: (provider, value) => post("/api/settings/secrets", { provider, value }),
         secretsDel: (provider) => del(`/api/settings/secrets/${provider}`),
         facesStatus: () => apiJson("/api/faces/status"),
@@ -752,6 +760,13 @@ async function openSettingsModal(): Promise<void> {
         historyClear: async () => { const r: any = await del("/api/history"); return Number(r.cleared ?? 0); },
         settingsGet: async () => ((await apiJson("/api/status")) as any).settings,
         settingsPost: (body) => post("/api/settings", body),
+        screenStatus: () => apiJson("/api/screen/status"),
+        screenStart: (body) => post("/api/screen/session/start", body),
+        screenStop: () => post("/api/screen/session/stop"),
+        screenPauseToggle: () => post("/api/screen/pause/toggle"),
+        blenderStatus: () => apiJson("/api/blender/status"),
+        blenderToken: () => post("/api/blender/token"),
+        blenderPing: () => post("/api/blender/ping"),
       },
     });
     settingsMod.init();
@@ -760,6 +775,9 @@ async function openSettingsModal(): Promise<void> {
     });
   }
   settingsMod.open();
+  if (typeof tabId === "string" && tabId) {
+    settingsModal.querySelector<HTMLElement>(`.settings-tabs .tab[data-tab="${tabId}"]`)?.click();
+  }
   selInput.innerHTML = `<option>chargement…</option>`;
   selOutput.innerHTML = `<option>chargement…</option>`;
   try {
@@ -773,15 +791,18 @@ async function openSettingsModal(): Promise<void> {
     if (data.error) throw new Error(data.error);
     fillDeviceSelect(selInput, data.inputs, data.current.input);
     fillDeviceSelect(selOutput, data.outputs, data.current.output);
-    const status = (await apiJson("/api/status")) as any;
-    const audioSettings = status?.settings?.audio || {};
-    if (typeof audioSettings.voice_answers === "boolean") inVoiceAnswers.checked = audioSettings.voice_answers;
-    if (typeof audioSettings.silence_ms === "number") inSilenceMs.value = String(audioSettings.silence_ms);
-    if (typeof audioSettings.max_record_s === "number") inMaxRecord.value = String(audioSettings.max_record_s);
   } catch {
-    selInput.innerHTML = `<option>indisponible</option>`;
-    selOutput.innerHTML = `<option>indisponible</option>`;
+    selInput.innerHTML = `<option value="sys">Par défaut (système)</option>`;
+    selOutput.innerHTML = `<option value="sys">Par défaut (système)</option>`;
     toast("Impossible de lister les périphériques audio", "warn");
+  }
+  try {
+    const status = (await apiJson("/api/status")) as any;
+    settingsMod.loadSettings(status?.settings || {});
+    applyAppearance(status?.settings?.appearance);
+    if (status?.screen) renderScreenStatus(status.screen);
+  } catch {
+    toast("Réglages serveur indisponibles", "warn");
   }
 }
 
@@ -789,30 +810,99 @@ function closeSettingsModal(): void {
   settingsModal.classList.remove("open");
 }
 
-async function applyAudioSettings(): Promise<void> {
-  const input = selInput.value === "sys" ? null : Number(selInput.value);
-  const output = selOutput.value === "sys" ? null : Number(selOutput.value);
+function applyAppearance(appearance?: { theme?: string; animations?: boolean }): void {
+  const root = document.documentElement;
+  root.dataset.theme = appearance?.theme === "light" ? "light" : "dark";
+  root.classList.toggle("animations-off", appearance?.animations === false);
+}
+
+interface ScreenStatus {
+  enabled: boolean;
+  active: boolean;
+  paused: boolean;
+  session_remaining_s: number;
+  session_max_s: number;
+  captures?: number;
+}
+
+let lastScreenStatus: ScreenStatus | null = null;
+
+function renderScreenStatus(st: ScreenStatus): void {
+  lastScreenStatus = st;
+  const pill = document.getElementById("pill-screen");
+  const text = document.getElementById("screen-text");
+  const pauseBtn = document.getElementById("btn-screen-pause-top") as HTMLButtonElement | null;
+  const pauseText = document.getElementById("screen-pause-top-text");
+  if (!pill || !text || !pauseBtn) return;
+  pill.classList.remove("ok", "warn", "err", "active");
+  if (!st.enabled) {
+    text.textContent = "désactivé";
+    pauseBtn.disabled = true;
+    pauseBtn.title = "Observation d'écran désactivée";
+    if (pauseText) pauseText.textContent = "⏸ Pause";
+    return;
+  }
+  pauseBtn.disabled = false;
+  pauseBtn.title = st.paused
+    ? "Reprendre l'observation d'écran (Ctrl+Maj+P)"
+    : "Mettre en pause l'observation d'écran (Ctrl+Maj+P)";
+  if (pauseText) pauseText.textContent = st.paused ? "▶ Reprendre" : "⏸ Pause";
+  if (st.active) {
+    const remaining = Math.max(0, Math.ceil(st.session_remaining_s));
+    if (st.paused) {
+      text.textContent = `pause · ${remaining} s`;
+      pill.classList.add("warn");
+    } else {
+      text.textContent = `session · ${remaining} s`;
+      pill.classList.add("active");
+    }
+  } else if (st.paused) {
+    text.textContent = "prêt · pause";
+    pill.classList.add("warn");
+  } else {
+    text.textContent = "prêt";
+    pill.classList.add("ok");
+  }
+}
+
+async function pollScreenStatus(): Promise<void> {
+  try {
+    const st = (await apiJson("/api/screen/status")) as ScreenStatus;
+    renderScreenStatus(st);
+  } catch { /* indicateur conservé */ }
+}
+
+async function toggleScreenPause(): Promise<void> {
+  if (!lastScreenStatus?.enabled) {
+    toast("Observation d'écran désactivée — active-la dans Services", "warn");
+    return;
+  }
+  try {
+    const st = (await apiJson("/api/screen/pause/toggle", { method: "POST" })) as ScreenStatus;
+    renderScreenStatus(st);
+    toast(st.paused ? "Observation d'écran en pause." : "Observation d'écran reprise.", st.paused ? "warn" : "success");
+    if (settingsMod) void settingsMod.refreshScreen?.();
+  } catch (err) {
+    toast(`Échec pause écran : ${formatSettingsError(err)}`, "warn");
+  }
+}
+
+async function applyAllSettings(): Promise<void> {
+  if (!settingsMod) return;
   const btn = el<HTMLButtonElement>("btn-settings-apply");
+  if (btn.disabled) return;
   btn.disabled = true;
   try {
-    const res = await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        audio: {
-          input_device: input,
-          output_device: output,
-          voice_answers: inVoiceAnswers.checked,
-          silence_ms: Math.max(200, Math.min(5000, Number(inSilenceMs.value) || 1200)),
-          max_record_s: Math.max(1, Math.min(60, Number(inMaxRecord.value) || 60)),
-        },
-      }),
-    });
-    if (!res.ok) throw new Error(await res.text());
+    const settings = await settingsMod.apply();
+    if (settings) {
+      applyAppearance(settings.appearance);
+      settingsMod.loadSettings(settings);
+    }
     closeSettingsModal();
-    toast("Réglages audio appliqués — micro redémarré", "success");
-  } catch {
-    toast("Échec de l'application des réglages audio", "warn");
+    toast("Réglages appliqués", "success");
+    void pollScreenStatus();
+  } catch (err) {
+    toast(formatSettingsError(err), "warn");
   } finally {
     btn.disabled = false;
   }
@@ -881,6 +971,9 @@ function handleHello(msg: ServerMessage): void {
     applySnapshot(status.gesture as Snapshot);
   }
   setMenuOpen(Boolean(status.menu?.menu_open));
+  applyAppearance((status.settings as any)?.appearance);
+  const anyStatus = status as any;
+  if (anyStatus.screen) renderScreenStatus(anyStatus.screen);
   if (status.settings.audio) {
     if (typeof status.settings.audio.voice_answers === "boolean") {
       inVoiceAnswers.checked = status.settings.audio.voice_answers;
@@ -923,10 +1016,10 @@ function setVoiceState(state: string, extra?: any): void {
   const vtPage = document.getElementById("voice-state-text-page");
   const dot = document.querySelector(".vs-dot");
   const dotPage = document.querySelector("#voice-state-page .vs-dot");
-  const cls = { off: "", idle: "", listening: "listening", thinking: "thinking", speaking: "speaking", error: "error" }[state] || "";
+  const cls = ({ off: "", idle: "", listening: "listening", thinking: "thinking", speaking: "speaking", error: "error" } as Record<string, string>)[state] || "";
   const labels: Record<string, string> = {
-    off: "hors ligne", idle: "inactif", listening: "écoute", thinking: "réflexion",
-    speaking: "parle", error: "erreur",
+    off: "hors ligne", idle: "inactif", listening: "écoute", transcribing: "transcription",
+    thinking: "réflexion", speaking: "parle", error: "erreur",
   };
   const label = labels[state] || state;
   function apply(el: HTMLElement | null, pageEl: HTMLElement | null, d: Element | null, dp: Element | null) {
@@ -978,17 +1071,21 @@ function handleMessage(msg: ServerMessage): void {
       visionDesc.classList.add("has-content");
       logEvent(`VISION : ${String(msg.text ?? "").slice(0, 80)}`);
       break;
-    case "settings_updated":
-      applySettingsToForm((msg.settings as { gestures: GestureSettings }).gestures);
-      {
-        const audio = (msg.settings as any)?.audio;
-        if (audio) {
-          if (typeof audio.voice_answers === "boolean") inVoiceAnswers.checked = audio.voice_answers;
-          if (typeof audio.silence_ms === "number") inSilenceMs.value = String(audio.silence_ms);
-          if (typeof audio.max_record_s === "number") inMaxRecord.value = String(audio.max_record_s);
-        }
+    case "settings_updated": {
+      const updated = (msg as any).settings;
+      if (!updated) break;
+      if (updated.gestures) applySettingsToForm(updated.gestures as GestureSettings);
+      const audio = updated.audio;
+      if (audio) {
+        if (typeof audio.voice_answers === "boolean") inVoiceAnswers.checked = audio.voice_answers;
+        if (typeof audio.silence_ms === "number") inSilenceMs.value = String(audio.silence_ms);
+        if (typeof audio.max_record_s === "number") inMaxRecord.value = String(audio.max_record_s);
       }
+      applyAppearance(updated.appearance);
+      if (settingsMod && !settingsModal.classList.contains("open")) settingsMod.loadSettings(updated);
+      void pollScreenStatus();
       break;
+    }
     case "emergency_stop":
       agentEmergency = Boolean(msg.active);
       if (agentEmergency) {
@@ -1202,6 +1299,11 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 window.addEventListener("keydown", (ev: KeyboardEvent) => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.code === "KeyP") {
+    ev.preventDefault();
+    if (!ev.repeat) void toggleScreenPause();
+    return;
+  }
   if (ev.key === "Escape") {
     if (currentPage && ws && ws.readyState === WebSocket.OPEN) {
       ev.preventDefault();
@@ -1287,11 +1389,13 @@ document.querySelectorAll<HTMLElement>(".settings-tabs .tab").forEach((tab) => {
     });
   });
 });
-el("btn-settings").addEventListener("click", openSettingsModal);
+el("btn-settings").addEventListener("click", () => void openSettingsModal());
 el("btn-settings-close").addEventListener("click", closeSettingsModal);
 el("btn-settings-cancel").addEventListener("click", closeSettingsModal);
-el("btn-settings-apply").addEventListener("click", applyAudioSettings);
-document.getElementById("btn-audio-settings-page")?.addEventListener("click", openSettingsModal);
+el("btn-settings-apply").addEventListener("click", () => void applyAllSettings());
+document.getElementById("btn-audio-settings-page")?.addEventListener("click", () => void openSettingsModal());
+document.getElementById("pill-screen")?.addEventListener("click", () => void openSettingsModal("services"));
+document.getElementById("btn-screen-pause-top")?.addEventListener("click", () => void toggleScreenPause());
 settingsModal.addEventListener("click", (e) => { if ((e as MouseEvent).target === settingsModal) closeSettingsModal(); });
 
 // ---------------------------------------------------------------------------
@@ -1475,5 +1579,13 @@ layoutMenu();
 tickClock();
 window.setInterval(tickClock, 1000);
 window.addEventListener("resize", layoutMenu);
+
+void pollScreenStatus();
+window.setInterval(() => {
+  if (!document.hidden) void pollScreenStatus();
+}, 1000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void pollScreenStatus();
+});
 
 connect();

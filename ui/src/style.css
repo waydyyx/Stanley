@@ -1702,3 +1702,139 @@ kbd {
 .scene-hierarchy .hier-kind { opacity: 0.6; font-size: 10px; }
 .scene-properties .prop-row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 12px; }
 .prop-swatch { display: inline-block; width: 10px; height: 10px; margin-right: 5px; border-radius: 2px; vertical-align: middle; }
+
+/* ------------------------------------------------------------------ P1 : services, indicateur écran, thème */
+.pill-btn {
+  font-family: var(--font);
+  cursor: pointer;
+  text-transform: none;
+  letter-spacing: 0.03em;
+}
+.pill-btn:not(:disabled):hover {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+.pill-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+#btn-screen-pause-top {
+  background: rgba(8, 18, 30, 0.6);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 6px 11px;
+  font-family: var(--font);
+  font-size: 11px;
+  cursor: pointer;
+}
+#btn-screen-pause-top:not(:disabled):hover {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+#btn-screen-pause-top:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.settings-modal {
+  width: min(780px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+}
+.settings-modal .settings-tabs {
+  flex-wrap: wrap;
+}
+.settings-modal .tuning-grid {
+  margin-bottom: 8px;
+}
+.settings-modal input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+#blender-token-out {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--amber);
+  background: rgba(4, 9, 16, 0.75);
+  color: var(--amber);
+  font-family: var(--mono);
+  font-size: 12px;
+  user-select: all;
+}
+#blender-token-row {
+  border: 1px solid rgba(255, 207, 109, 0.35);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+#btn-screen-start:disabled, #btn-screen-stop:disabled, #btn-screen-pause:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+html.animations-off *,
+html.animations-off *::before,
+html.animations-off *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+:root[data-theme="light"] {
+  --bg: #eef4fb;
+  --ink: #0c2236;
+  --muted: #526b82;
+  --cyan: #067a99;
+  --cyan-soft: rgba(6, 122, 153, 0.12);
+  --green: #12834a;
+  --amber: #a86500;
+  --red: #c0313e;
+  --line: rgba(12, 70, 110, 0.2);
+  --panel: rgba(255, 255, 255, 0.9);
+  --glass: rgba(255, 255, 255, 0.9);
+}
+:root[data-theme="light"] body {
+  background: var(--bg);
+  color: var(--ink);
+}
+:root[data-theme="light"] .topbar,
+:root[data-theme="light"] .panel,
+:root[data-theme="light"] .modal,
+:root[data-theme="light"] .page {
+  background: rgba(249, 252, 255, 0.96);
+  color: var(--ink);
+}
+:root[data-theme="light"] .page {
+  background: rgba(238, 245, 252, 0.98);
+}
+:root[data-theme="light"] input,
+:root[data-theme="light"] select,
+:root[data-theme="light"] textarea,
+:root[data-theme="light"] .secrets-list,
+:root[data-theme="light"] .faces-list,
+:root[data-theme="light"] .scene-hierarchy,
+:root[data-theme="light"] .scene-library,
+:root[data-theme="light"] .scene-properties,
+:root[data-theme="light"] .scene3d-toolbar,
+:root[data-theme="light"] .scene3d-left,
+:root[data-theme="light"] .scene3d-right,
+:root[data-theme="light"] .settings-modal .tuning-grid input[type="number"] {
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--ink);
+  border-color: var(--line);
+}
+:root[data-theme="light"] .pill,
+:root[data-theme="light"] #btn-screen-pause-top {
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--muted);
+}
+:root[data-theme="light"] .chat-msg,
+:root[data-theme="light"] .voice-transcript {
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--ink);
+}
+:root[data-theme="light"] #clock-time {
+  color: var(--ink);
+}

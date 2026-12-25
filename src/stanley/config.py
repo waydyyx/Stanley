@@ -176,6 +176,7 @@ class FaceSettings(BaseModel):
 
 
 class AppearanceSettings(BaseModel):
+    theme: Literal["dark", "light"] = "dark"
     accent: str = "#3fe3ff"
     animations: bool = True
 

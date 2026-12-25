@@ -23,6 +23,8 @@
           <div class="pill" id="pill-gesture"><i></i><span>Geste</span><b id="gesture-text">aucun</b></div>
           <div class="pill" id="pill-faces"><i></i><span>Visages</span><b id="faces-text">–</b></div>
           <div class="pill" id="pill-anchor"><i></i><span>Ancrage</span><b id="anchor-text">–</b></div>
+          <button class="pill pill-btn" id="pill-screen" title="Observation d'écran — cliquer pour ouvrir les réglages Services"><i></i><span>Écran</span><b id="screen-text">désactivé</b></button>
+          <button class="pill pill-btn" id="btn-screen-pause-top" title="Pause / reprendre l'observation d'écran (Ctrl+Maj+P)" disabled><span id="screen-pause-top-text">⏸ Pause</span></button>
         </div>
         <button id="btn-emergency" title="Arrêt d'urgence : coupe mouvements, observations et remarques" style="background:#b3202a;color:#fff;border:1px solid #ff5b66;border-radius:8px;padding:6px 10px;font-weight:700;cursor:pointer;white-space:nowrap;">■ ARRÊT D'URGENCE</button>
         <div class="clock">
@@ -381,6 +383,7 @@
             <button class="tab" data-tab="audio">Audio</button>
             <button class="tab" data-tab="appearance">Apparence</button>
             <button class="tab" data-tab="privacy">Confidentialité</button>
+            <button class="tab" data-tab="services">Services</button>
             <button class="tab" data-tab="faces">Visages</button>
           </div>
           <div class="settings-panels">
@@ -408,7 +411,7 @@
               <div class="block-head"><span>Caméra</span></div>
               <div class="tuning-grid">
                 <label>Index <input type="number" id="s-cam-index" value="0" min="0" max="5" disabled title="Doit rester 0 (Emeet PIXY)" /></label>
-                <label>Résolution <select id="s-cam-res"><option>640x480</option><option>1280x720</option></select></label>
+                <label>Résolution <select id="s-cam-res"><option value="640x480">640×480</option><option value="1280x720">1280×720</option></select></label>
                 <label>FPS <input type="number" id="s-cam-fps" value="12" min="1" max="60" /></label>
                 <button id="btn-cam-restart" class="primary small">Redémarrer caméra</button>
               </div>
@@ -451,7 +454,7 @@
             <div class="tab-panel" data-tab="appearance">
               <div class="block-head"><span>Thème</span></div>
               <div class="tuning-grid">
-                <label>Thème <select id="s-theme"><option>Stanley (sombre)</option><option>Clair</option></select></label>
+                <label>Thème <select id="s-theme"><option value="dark">Stanley (sombre)</option><option value="light">Clair</option></select></label>
                 <label class="check"><input type="checkbox" id="s-anim" /> Animations</label>
               </div>
               <div class="modal-note">L'identité visuelle Stanley (cyan #3fe3ff, fond #04070e) est conservée.</div>
@@ -478,6 +481,46 @@
               </div>
               <div id="faces-status" class="modal-note" style="font-size:11px;"></div>
               <div class="modal-note">Aucune image n'est stockée. Seul un vecteur de description locale est conservé. Suppression irréversible.</div>
+            </div>
+            <!-- Services étendus (phases 3 à 8) : tous désactivés par défaut, données personnelles -->
+            <div class="tab-panel" data-tab="services">
+              <div class="block-head"><span>Fonctions avec données personnelles</span></div>
+              <div class="tuning-grid">
+                <label class="check"><input type="checkbox" id="s-memory" /> Mémoire longue (« retiens que… »)</label>
+                <label class="check"><input type="checkbox" id="s-agenda" /> Agenda, rappels, minuteurs, briefing</label>
+                <label class="check"><input type="checkbox" id="s-email" /> E-mails Gmail (brouillons uniquement, pas d'envoi)</label>
+                <label class="check"><input type="checkbox" id="s-web" /> Recherche web DuckDuckGo (envoi de la requête)</label>
+                <label class="check"><input type="checkbox" id="s-files" /> Lecture fichiers dans dossiers autorisés</label>
+                <label class="check"><input type="checkbox" id="s-pc" /> Contrôle PC (ouvrir apps, volume, fenêtres)</label>
+                <label class="check"><input type="checkbox" id="s-voiceid" /> Reconnaissance vocale locale (confort, pas sécurité)</label>
+              </div>
+              <div class="block-head"><span>Observation d'écran (mémoire uniquement)</span></div>
+              <div class="tuning-grid">
+                <label class="check" style="grid-column: span 2;"><input type="checkbox" id="s-screen" /> Observation d'écran activée (aucune capture sur disque)</label>
+                <label>Durée max session (s) <input type="number" id="s-screen-max" min="5" max="600" step="5" value="60" /></label>
+                <label class="check" style="grid-column: span 2;"><input type="checkbox" id="s-screen-consent" /> Je consens à une session d'observation d'écran limitée dans le temps</label>
+                <button id="btn-screen-start" class="primary small" type="button">▶ Démarrer session</button>
+                <button id="btn-screen-stop" class="ghost small" type="button">⏹ Arrêter session</button>
+                <button id="btn-screen-pause" class="ghost small" type="button">⏸ Pause / reprendre</button>
+              </div>
+              <div id="screen-session-status" class="modal-note">Statut écran : —</div>
+              <div class="modal-note">Session en mémoire uniquement, plafonnée dans le temps, sans capture disque ni journal. Applications sensibles exclues par défaut (gestionnaires de mots de passe, banque). L'analyse en ligne exige un consentement séparé (désactivée par défaut). « Appliquer » enregistre l'activation.</div>
+              <div class="block-head"><span>Pont Blender local</span></div>
+              <div class="tuning-grid">
+                <label class="check" style="grid-column: span 2;"><input type="checkbox" id="s-blender" /> Pont Blender activé (LAB reste l'éditeur principal)</label>
+                <button id="btn-blender-token" class="ghost small" type="button">Générer un jeton</button>
+                <button id="btn-blender-ping" class="ghost small" type="button">Tester le pont (ping)</button>
+              </div>
+              <div id="blender-status" class="modal-note">Blender : —</div>
+              <div id="blender-token-row" class="modal-note hidden">Jeton (affiché une seule fois) : <input type="text" id="blender-token-out" readonly /></div>
+              <div id="blender-ping-result" class="modal-note"></div>
+              <div class="block-head"><span>Expérience JARVIS</span></div>
+              <div class="tuning-grid">
+                <label class="check"><input type="checkbox" id="s-streaming" /> Réponses LLM progressives (streaming)</label>
+                <label class="check"><input type="checkbox" id="s-followup" /> Conversation de suivi (sans redire « Stanley »)</label>
+                <label class="check"><input type="checkbox" id="s-bargein" /> Interruption pendant la parole</label>
+              </div>
+              <div class="modal-note">Chaque fonction peut être désactivée à tout moment. Toute action sensible exige une confirmation explicite avant exécution.</div>
             </div>
           </div>
           <div class="modal-actions settings-modal-actions">

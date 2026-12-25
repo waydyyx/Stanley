@@ -130,13 +130,23 @@ class ScreenObserver:
 
     def status(self) -> dict[str, Any]:
         cfg = self._settings().screen
+        expired = False
         with self._lock:
+            now = time.monotonic()
+            if self._active and now - self._session_started > self._session_max_s:
+                # Session expirée : on la referme automatiquement (aucune capture
+                # ne doit rester possible après la limite annoncée).
+                self._active = False
+                self._paused = False
+                expired = True
             remaining = 0.0
             if self._active:
-                remaining = max(0.0, self._session_max_s - (time.monotonic() - self._session_started))
+                remaining = max(0.0, self._session_max_s - (now - self._session_started))
             active = self._active
             paused = self._paused
             session_max = self._session_max_s if active else cfg.session_max_s
+        if expired:
+            self.journal.log("screen_session_expired")
         return {
             "enabled": cfg.enabled,
             "active": active,
