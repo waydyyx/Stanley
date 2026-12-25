@@ -429,7 +429,6 @@ function hidePage(): void {
   if (!menuOpen) {
     const idle = el("idle-hint");
     idle.style.opacity = "1";
-    idle.style.transform = "translate(-50%, -46%)";
     idle.style.pointerEvents = "auto";
   }
 }
