@@ -2959,3 +2959,179 @@ kbd { border-radius: 3px; background: rgba(17, 25, 31, 0.8); color: var(--ink); 
   }
   .scene-drawer-toggle { border-radius: 4px; }
 }
+
+/* ------------------------------------------------------------------ R5 : réglages et finitions */
+:root[data-theme="light"] {
+  --accent: #0b7184;
+  --accent-rgb: 11, 113, 132;
+  --accent-soft: rgba(11, 113, 132, 0.1);
+  --line: rgba(12, 65, 84, 0.18);
+}
+.modal-backdrop {
+  background: rgba(3, 8, 12, 0.78);
+  backdrop-filter: blur(7px);
+}
+.settings-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(940px, calc(100vw - 32px));
+  max-height: calc(100vh - 28px);
+  padding: clamp(18px, 2.4vw, 28px);
+  overflow: hidden;
+  border: 1px solid rgba(177, 211, 221, 0.18);
+  border-radius: 5px;
+  background: linear-gradient(145deg, rgba(14, 22, 28, 0.97), rgba(8, 14, 19, 0.97));
+  box-shadow: 0 28px 90px rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(14px);
+}
+.settings-modal .modal-head {
+  flex: none;
+  margin-bottom: 14px;
+  padding-bottom: 15px;
+  border-bottom: 1px solid rgba(177, 211, 221, 0.13);
+  color: var(--ink);
+  font-family: "Segoe UI Variable Display", "Segoe UI", Arial, sans-serif;
+  font-size: 24px;
+  font-weight: 620;
+  letter-spacing: -0.035em;
+}
+.settings-modal .modal-head button {
+  width: 34px;
+  height: 34px;
+  border: 1px solid rgba(177, 211, 221, 0.13);
+  border-radius: 4px;
+  background: rgba(5, 11, 15, 0.55);
+  font-size: 16px;
+}
+.settings-modal .modal-head button:hover { border-color: var(--red); }
+.settings-modal .settings-tabs {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 3px;
+  margin-bottom: 16px;
+  padding-bottom: 1px;
+  overflow-x: auto;
+  border-bottom: 1px solid rgba(177, 211, 221, 0.1);
+  scrollbar-width: thin;
+}
+.settings-modal .settings-tabs .tab {
+  flex: none;
+  min-height: 38px;
+  padding: 8px 11px;
+  border-bottom-width: 2px;
+  color: #aab6bb;
+  font-size: 9px;
+  letter-spacing: 0.1em;
+}
+.settings-modal .settings-tabs .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.settings-modal .settings-panels {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: calc(100vh - 230px);
+  padding: 2px 6px 6px 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--accent-rgb), 0.22) transparent;
+}
+.settings-modal .tab-panel { padding: 4px 2px; }
+.settings-modal .tab-panel .block-head {
+  margin: 15px 0 9px;
+  color: #bdc8cb;
+  font-size: 9px;
+  letter-spacing: 0.15em;
+}
+.settings-modal .tab-panel .block-head:first-child { margin-top: 2px; }
+.settings-modal .tuning-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 13px;
+  margin: 0 0 13px;
+}
+.settings-modal .tuning-grid > label:not(.check) {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  color: #aeb9bd;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+.settings-modal .tuning-grid input:not([type="checkbox"]),
+.settings-modal .tuning-grid select,
+.settings-modal .modal-field select {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid rgba(177, 211, 221, 0.15);
+  border-radius: 4px;
+  background: rgba(5, 11, 15, 0.8);
+  color: var(--ink);
+  font: 12px var(--font);
+}
+.settings-modal input:focus-visible,
+.settings-modal select:focus-visible,
+.settings-modal button:focus-visible {
+  outline: 2px solid rgba(var(--accent-rgb), 0.64);
+  outline-offset: 2px;
+}
+.settings-modal .check {
+  min-height: 34px;
+  color: #c2cbcd;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.settings-modal .check input { accent-color: var(--accent); }
+.settings-modal .modal-note {
+  margin: 11px 0 13px;
+  padding: 10px 12px;
+  border: 1px solid rgba(177, 211, 221, 0.1);
+  border-radius: 4px;
+  background: rgba(5, 11, 15, 0.46);
+  color: #9eacb1;
+  font-size: 10px;
+  line-height: 1.6;
+}
+.settings-modal .secrets-list,
+.settings-modal .faces-list {
+  border: 1px solid rgba(177, 211, 221, 0.13);
+  border-radius: 4px;
+  background: rgba(5, 11, 15, 0.62);
+}
+.settings-modal .modal-actions {
+  flex: none;
+  margin-top: 11px;
+  padding-top: 13px;
+  border-top: 1px solid rgba(177, 211, 221, 0.13);
+}
+.settings-modal .modal-actions button { min-height: 38px; border-radius: 4px; }
+.settings-modal .modal-actions button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #071116;
+  font-weight: 650;
+}
+.settings-modal .modal-actions button.primary:hover { background: #a6e3ec; }
+#cam-home {
+  min-height: 38px;
+  border-radius: 4px;
+}
+#cam-home svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+
+button:not(:disabled) { transition: color 160ms ease, background-color 160ms ease, border-color 160ms ease, transform 160ms ease; }
+.settings-btn:hover,
+.primary-nav-link:hover,
+.ghost:not(:disabled):hover,
+.primary:not(:disabled):hover,
+.ai-btn:hover,
+.mode-btn:hover,
+.prim-btn:hover { transform: translateY(-1px); }
+html.animations-off,
+html.animations-off body { scroll-behavior: auto !important; }
+
+@media (max-width: 680px) {
+  .settings-modal { width: calc(100vw - 16px); max-height: calc(100vh - 16px); padding: 16px; }
+  .settings-modal .modal-head { font-size: 21px; }
+  .settings-modal .settings-panels { max-height: calc(100vh - 210px); }
+  .settings-modal .tuning-grid { grid-template-columns: minmax(0, 1fr); }
+  .settings-modal .tuning-grid > [style*="grid-column: span 2"] { grid-column: auto !important; }
+}
