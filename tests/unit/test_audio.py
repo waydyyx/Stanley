@@ -75,8 +75,41 @@ def test_wake_word_variants():
     assert text_contains_wake("Stanley, quelle heure est-il ?")
     assert text_contains_wake("salut stanly")
     assert text_contains_wake("stanley's")
+    assert text_contains_wake("standley")
+    assert text_contains_wake("stangley")
+    assert text_contains_wake("stan ley")
+    assert text_contains_wake("stan")
+    assert text_contains_wake("STANLÉ")
     assert not text_contains_wake("bonjour")
     assert not text_contains_wake("stanislav")
+    assert not text_contains_wake("standard")
+
+
+def test_wake_vosk_partial_then_final_reraises_after_reset(monkeypatch):
+    from stanley.audio.wakeword import WakeWordDetector
+
+    det = WakeWordDetector("off")
+    det.method = "vosk"
+
+    class _Rec:
+        def __init__(self):
+            self.n = 0
+
+        def AcceptWaveform(self, pcm):
+            self.n += 1
+            return False
+
+        def PartialResult(self):
+            return json.dumps({"partial": "salut stan ley" if self.n < 2 else "salut"})
+
+    import json
+
+    det._vosk_recognizer = _Rec()
+    monkeypatch.setattr(det, "reset", lambda: None)
+    assert det.feed(np.zeros(1600, dtype=np.float32)) is True
+    det._vosk_recognizer = _Rec()
+    det._vosk_recognizer.n = 1
+    assert det.feed(np.zeros(1600, dtype=np.float32)) is False
 
 
 def test_wake_detector_off():

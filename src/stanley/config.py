@@ -111,8 +111,8 @@ class AudioSettings(BaseModel):
     voice_answers: bool = True
     wakeword: str = "auto"  # auto | porcupine | vosk | off
     vad_threshold: float = Field(default=0.006, ge=0.0005, le=0.2)
-    # Fin de phrase après ~1,2 s de silence (réglable dans l'interface).
-    silence_ms: int = Field(default=1200, ge=200, le=5000)
+    # Fin de phrase après ~2,5 s de silence pour laisser finir les demandes (réglable).
+    silence_ms: int = Field(default=2500, ge=200, le=5000)
     max_record_s: float = Field(default=60.0, ge=1.0, le=60.0)
 
 
@@ -176,8 +176,8 @@ class FaceSettings(BaseModel):
 
 
 class AppearanceSettings(BaseModel):
-    theme: Literal["dark", "light"] = "dark"
-    accent: str = "#3fe3ff"
+    theme: Literal["dark", "light", "bpsr"] = "dark"
+    accent: str = "#c5c24d"
     animations: bool = True
     hologram: bool = True
 
@@ -320,7 +320,7 @@ class BlenderSettings(BaseModel):
 
 class Settings(BaseModel):
     # Version des préférences pour les migrations ponctuelles (B4 notamment).
-    prefs_version: int = 1
+    prefs_version: int = 2
     vision: VisionSettings = Field(default_factory=VisionSettings)
     gestures: GestureSettings = Field(default_factory=GestureSettings)
     audio: AudioSettings = Field(default_factory=AudioSettings)
@@ -358,11 +358,19 @@ def load_settings() -> Settings:
             try:
                 raw = json.loads(PREFS_PATH.read_text("utf-8"))
                 settings = Settings.model_validate(raw)
+                raw_version = int(raw.get("prefs_version", 0) or 0) if isinstance(raw, dict) else 0
                 # B4 : les anciennes préférences enregistrées avec les remarques
                 # spontanées actives sont migrées une seule fois vers « désactivé ».
-                if int(raw.get("prefs_version", 0) or 0) < 1:
+                if raw_version < 1:
                     settings.agent.spontaneous_enabled = False
-                    settings.prefs_version = 1
+                if raw_version < 2:
+                    # Écoute complète : les anciennes préférences coupaient la parole
+                    # après ~0,9 s de pause et 12 s maximum.
+                    if settings.audio.silence_ms <= 1200:
+                        settings.audio.silence_ms = 2500
+                    if settings.audio.max_record_s <= 12.0:
+                        settings.audio.max_record_s = 60.0
+                    settings.prefs_version = 2
             except Exception:  # fichier corrompu -> on repart sur les défauts
                 settings = Settings()
         PREFS_PATH.write_text(settings.model_dump_json(indent=2), encoding="utf-8")

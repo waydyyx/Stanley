@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import numpy as np
@@ -21,26 +23,59 @@ from .audio_utils import float_to_pcm16
 
 logger = logging.getLogger("stanley.audio.wake")
 
-# Variantes reconnues par Vosk (petit modèle FR) pour « Stanley ».
-_WAKE_PATTERNS = [
-    r"\bstanley\b",
-    r"\bstanly\b",
-    r"\bstanlay\b",
-    r"\bstanlee\b",
-    r"\bstan\s*lee\b",
-    r"\bstan\s*ley\b",
-    r"\bstan\s*le\b",
-    r"\bstanl[ée]e?\b",
-    r"\bstangley\b",
-    r"\bstanley['’]?s\b",
-    r"\bsta?nley\b",
-]
-_WAKE_RE = re.compile("|".join(_WAKE_PATTERNS), re.IGNORECASE)
+# Variantes exactes reconnues par Vosk (petit modèle FR) pour « Stanley ».
+_WAKE_WORDS = {
+    "stanley",
+    "stanly",
+    "stanlee",
+    "stanlay",
+    "stanlei",
+    "stanlais",
+    "stanlez",
+    "stanle",
+    "stanli",
+    "stanlie",
+    "stangley",
+    "stengley",
+    "stantley",
+    "standley",
+    "stanleigh",
+    "stanleye",
+}
+# Préfixes partiels émis par Vosk pendant que le mot est encore en cours.
+_PARTIAL_WAKE = {"stan", "stanl", "stanle"}
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _normalize_ascii(text: str) -> str:
+    lowered = (text or "").lower().replace("\u2019", "'")
+    decomposed = unicodedata.normalize("NFKD", lowered)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _token_matches_wake(token: str) -> bool:
+    if not token:
+        return False
+    if token in _WAKE_WORDS or token in _PARTIAL_WAKE:
+        return True
+    if len(token) >= 5 and token.startswith(("stan", "sten")):
+        # Tolère les petites déformations phonétiques de Vosk (stangley, stantley…).
+        return SequenceMatcher(None, token, "stanley").ratio() >= 0.78
+    return False
 
 
 def text_contains_wake(text: str) -> bool:
-    normalized = (text or "").lower().replace("’", "'")
-    return bool(_WAKE_RE.search(normalized))
+    """Retourne True si le texte reconnu contient une variante de « Stanley »."""
+    tokens = _TOKEN_RE.findall(_normalize_ascii(text))
+    for index, token in enumerate(tokens):
+        if _token_matches_wake(token):
+            return True
+        # « stan ley », « stan lee », « s tanley » : mot coupé en deux tokens.
+        if index + 1 < len(tokens):
+            joined = token + tokens[index + 1]
+            if _token_matches_wake(joined):
+                return True
+    return False
 
 
 class WakeWordDetector:
@@ -158,18 +193,25 @@ class WakeWordDetector:
     def _feed_vosk(self, samples_16k: np.ndarray) -> bool:
         pcm = float_to_pcm16(samples_16k)
         rec = self._vosk_recognizer
+        if rec is None:
+            return False
         if rec.AcceptWaveform(pcm):
-            text = json.loads(rec.Result()).get("text", "")
+            try:
+                text = json.loads(rec.Result()).get("text", "")
+            except Exception:  # noqa: BLE001
+                text = ""
+            # Le partiel précédent peut contenir le mot avant que le résultat final
+            # ne soit vidé ou reformulé par Vosk.
+            found = text_contains_wake(text) or text_contains_wake(self._last_partial)
             self.reset()
-        else:
+            return found
+        try:
             text = json.loads(rec.PartialResult()).get("partial", "")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if text:
             self._last_partial = text
-        if text and text != self._last_partial:
-            self._last_partial = text
-        if text_contains_wake(text):
-            return True
-        # Le partiel peut contenir « stanley » sans changer ensuite : on teste à chaque bloc.
-        return False
+        return text_contains_wake(text)
 
     def close(self) -> None:
         try:

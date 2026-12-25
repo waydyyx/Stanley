@@ -135,7 +135,7 @@ class ProceduralBackend(GenerationBackend):
             # Composition par défaut : socle + volume + sommet, explicitement procédurale.
             parts = [
                 {"kind": "box", "name": "socle", "position": [0.0, 0.15, 0.0], "size": [1.6, 0.3, 1.2], "color": color or "#475569"},
-                {"kind": "box", "name": "volume", "position": [0.0, 0.9, 0.0], "size": [1.0, 1.2, 0.9], "color": color or "#3fe3ff"},
+                {"kind": "box", "name": "volume", "position": [0.0, 0.9, 0.0], "size": [1.0, 1.2, 0.9], "color": color or "#c5c24d"},
                 {"kind": "sphere", "name": "sommet", "position": [0.0, 1.75, 0.0], "size": [0.5, 0.5, 0.5], "color": "#f5f5f7"},
             ]
             return GeneratedModel(
@@ -157,7 +157,7 @@ class ProceduralBackend(GenerationBackend):
                     "name": f"{kind}_procedural",
                     "position": position,
                     "size": size,
-                    "color": color or "#3fe3ff",
+                    "color": color or "#c5c24d",
                 }
             ],
             note=f"Primitive « {kind} » dimensionnée procéduralement à partir du prompt.",
@@ -431,7 +431,7 @@ class GenerationService:
                 # Groupe pivot si plusieurs pièces.
                 if len(chosen.objects) > 1:
                     grp_name = name or f"modele_{chosen.template or 'procedural'}"
-                    mat = self.store._default_material(color or "#3fe3ff")  # noqa: SLF001
+                    mat = self.store._default_material(color or "#c5c24d")  # noqa: SLF001
                     group = self.store._new_object_locked(  # noqa: SLF001
                         {
                             "kind": "group",
@@ -451,7 +451,7 @@ class GenerationService:
                         if kind not in PRIMITIVES:
                             kind = "box"
                         pmat = self.store._default_material(  # noqa: SLF001
-                            part.get("color") or color or "#3fe3ff", **(part.get("material") or {})
+                            part.get("color") or color or "#c5c24d", **(part.get("material") or {})
                         )
                         child = self.store._new_object_locked(  # noqa: SLF001
                             {
@@ -471,7 +471,7 @@ class GenerationService:
                 else:
                     part = chosen.objects[0]
                     pmat = self.store._default_material(  # noqa: SLF001
-                        part.get("color") or color or "#3fe3ff", **(part.get("material") or {})
+                        part.get("color") or color or "#c5c24d", **(part.get("material") or {})
                     )
                     obj = self.store._new_object_locked(  # noqa: SLF001
                         {
@@ -581,7 +581,7 @@ class GenerationService:
     ) -> dict[str, Any]:
         with self.store._lock:  # noqa: SLF001
             self.store._push_undo_locked()  # noqa: SLF001
-            mat = self.store._default_material("#3fe3ff")  # noqa: SLF001
+            mat = self.store._default_material("#c5c24d")  # noqa: SLF001
             grp = self.store._new_object_locked(  # noqa: SLF001
                 {
                     "kind": "group",
@@ -601,7 +601,7 @@ class GenerationService:
                 if kind not in PRIMITIVES:
                     kind = "box"
                 pmat = self.store._default_material(  # noqa: SLF001
-                    part.get("color") or "#3fe3ff", **(part.get("material") or {})
+                    part.get("color") or "#c5c24d", **(part.get("material") or {})
                 )
                 child = self.store._new_object_locked(  # noqa: SLF001
                     {

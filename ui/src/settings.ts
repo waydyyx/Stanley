@@ -342,7 +342,7 @@ export function createSettings(container: HTMLElement, opts: SettingsOptions): S
     setValue("s-face-thresh", clampNumber(faces.match_threshold, 0, 1, 0.78));
 
     const themeSel = document.getElementById("s-theme") as HTMLSelectElement | null;
-    setSelect(themeSel, appearance.theme === "light" ? "light" : "dark", "dark");
+    setSelect(themeSel, ["dark", "light", "bpsr"].includes(appearance.theme) ? appearance.theme : "dark", "dark");
     setCheck("s-anim", appearance.animations !== false);
     setCheck("s-holo", appearance.hologram !== false);
 
@@ -371,7 +371,7 @@ export function createSettings(container: HTMLElement, opts: SettingsOptions): S
     setSelect(inputSel, audio.input_device == null ? "sys" : String(audio.input_device));
     setSelect(outputSel, audio.output_device == null ? "sys" : String(audio.output_device));
     setCheck("s-audio-answers", audio.voice_answers !== false);
-    setValue("s-audio-silence", clampNumber(audio.silence_ms, 200, 5000, 1200));
+    setValue("s-audio-silence", clampNumber(audio.silence_ms, 200, 5000, 2500));
     setValue("s-audio-max", clampNumber(audio.max_record_s, 1, 60, 60));
   }
 
@@ -422,7 +422,8 @@ export function createSettings(container: HTMLElement, opts: SettingsOptions): S
       match_threshold: clampNumber((document.getElementById("s-face-thresh") as HTMLInputElement | null)?.value, 0, 1, 0.78),
     };
 
-    const theme = (document.getElementById("s-theme") as HTMLSelectElement | null)?.value === "light" ? "light" : "dark";
+    const themeValue = (document.getElementById("s-theme") as HTMLSelectElement | null)?.value;
+    const theme = ["dark", "light", "bpsr"].includes(themeValue || "") ? themeValue : "dark";
     const appearancePatch = {
       theme,
       animations: isCheck("s-anim"),
@@ -461,7 +462,7 @@ export function createSettings(container: HTMLElement, opts: SettingsOptions): S
 
     const audioPatch: any = {
       voice_answers: isCheck("s-audio-answers"),
-      silence_ms: clampNumber((document.getElementById("s-audio-silence") as HTMLInputElement | null)?.value, 200, 5000, 1200),
+      silence_ms: clampNumber((document.getElementById("s-audio-silence") as HTMLInputElement | null)?.value, 200, 5000, 2500),
       max_record_s: clampNumber((document.getElementById("s-audio-max") as HTMLInputElement | null)?.value, 1, 60, 60),
     };
     const inputSel = document.getElementById("s-audio-input") as HTMLSelectElement | null;

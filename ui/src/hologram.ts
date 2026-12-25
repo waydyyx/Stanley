@@ -16,17 +16,18 @@ export type HologramController = {
   setMicLevel: (level: number) => void;
   setSubtitle: (text: string) => void;
   setEnabled: (enabled: boolean) => void;
+  setTheme: (theme: string) => void;
 };
 
 type Palette = { rgb: [number, number, number]; label: string };
 
 const PALETTES: Record<string, Palette> = {
   off: { rgb: [122, 148, 170], label: "hors ligne" },
-  idle: { rgb: [63, 227, 255], label: "veille" },
-  listening: { rgb: [109, 255, 168], label: "écoute" },
-  transcribing: { rgb: [255, 207, 109], label: "transcription" },
-  thinking: { rgb: [255, 207, 109], label: "réflexion" },
-  speaking: { rgb: [99, 240, 255], label: "parole" },
+  idle: { rgb: [197, 194, 77], label: "veille" },
+  listening: { rgb: [167, 189, 123], label: "écoute" },
+  transcribing: { rgb: [197, 163, 102], label: "transcription" },
+  thinking: { rgb: [197, 163, 102], label: "réflexion" },
+  speaking: { rgb: [207, 203, 105], label: "parole" },
   error: { rgb: [255, 109, 122], label: "erreur" },
 };
 
@@ -61,12 +62,14 @@ export function createHologram(opts: { isAssistantPage: () => boolean }): Hologr
   let mediaQuery: MediaQueryList | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let showMainNow: boolean | null = null;
+  let bpsrTheme = false;
 
   const hudStateEl = () => document.getElementById("holo-hud-state");
   const mainStateEl = () => document.getElementById("assistant-holo-state");
   const subtitleEl = () => document.getElementById("assistant-holo-subtitle");
 
   function palette(): Palette {
+    if (bpsrTheme && state === "idle") return { rgb: [131, 185, 232], label: "veille" };
     return PALETTES[state] ?? PALETTES.idle;
   }
 
@@ -464,6 +467,10 @@ export function createHologram(opts: { isAssistantPage: () => boolean }): Hologr
       enabled = next;
       dirty = true;
       applyVisibility();
+    },
+    setTheme(theme: string) {
+      bpsrTheme = theme === "bpsr";
+      dirty = true;
     },
   };
 }

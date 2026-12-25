@@ -801,7 +801,9 @@ export function createScene3D(
         const rot = obj.rotation.map((v) => Math.round(v)).join(", ");
         const scl = obj.scale.map((v) => v.toFixed(2)).join(", ");
         const rawColor = String(obj.material?.color || "");
-        const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : "#3fe3ff";
+        const color = /^#[0-9a-fA-F]{3,8}$/.test(rawColor)
+          ? rawColor
+          : getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#c5c24d";
         const name = escapeHtml(obj.name);
         const kind = escapeHtml(obj.kind);
         props.innerHTML = `
@@ -990,7 +992,7 @@ export function createScene3D(
       let dot = dots[i];
       if (!dot) {
         dot = dots[i] = document.createElement("div");
-        dot.style.cssText = "position:absolute;z-index:2;width:18px;height:18px;margin:-9px;border-radius:50%;border:2px solid #3fe3ff;pointer-events:none";
+        dot.style.cssText = "position:absolute;z-index:2;width:18px;height:18px;margin:-9px;border-radius:50%;border:2px solid var(--accent);pointer-events:none";
         viewportEl.appendChild(dot);
       }
       const h = sorted[i];

@@ -3,6 +3,7 @@ import * as THREE from "three";
 export interface BackgroundHandle {
   setMenuOpen(open: boolean): void;
   setPinch(active: boolean): void;
+  setTheme(theme: string): void;
 }
 
 /** Décor 3D sobre : icosaèdre filaire + particules, réactif à l'état du menu. */
@@ -20,25 +21,25 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
   const outerGeo = new THREE.WireframeGeometry(new THREE.IcosahedronGeometry(2.25, 1));
   const outer = new THREE.LineSegments(
     outerGeo,
-    new THREE.LineBasicMaterial({ color: 0x27bfe8, transparent: true, opacity: 0.16 }),
+    new THREE.LineBasicMaterial({ color: 0xbab64a, transparent: true, opacity: 0.12 }),
   );
   group.add(outer);
 
   const inner = new THREE.Mesh(
     new THREE.IcosahedronGeometry(1.35, 1),
-    new THREE.MeshBasicMaterial({ color: 0x0d5c84, transparent: true, opacity: 0.16, wireframe: true }),
+    new THREE.MeshBasicMaterial({ color: 0x494722, transparent: true, opacity: 0.12, wireframe: true }),
   );
   group.add(inner);
 
   const ring = new THREE.Mesh(
     new THREE.TorusGeometry(2.7, 0.006, 6, 140),
-    new THREE.MeshBasicMaterial({ color: 0x4fe6ff, transparent: true, opacity: 0.22 }),
+    new THREE.MeshBasicMaterial({ color: 0xc4c04f, transparent: true, opacity: 0.14 }),
   );
   ring.rotation.x = Math.PI / 2.25;
   group.add(ring);
 
   // Particules
-  const count = 500;
+  const count = 260;
   const positions = new Float32Array(count * 3);
   for (let i = 0; i < count; i++) {
     const r = 3.2 + Math.random() * 7.5;
@@ -52,13 +53,15 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
   pGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
   const particles = new THREE.Points(
     pGeo,
-    new THREE.PointsMaterial({ color: 0x6fdcff, size: 0.035, transparent: true, opacity: 0.55 }),
+    new THREE.PointsMaterial({ color: 0xaaa64b, size: 0.035, transparent: true, opacity: 0.28 }),
   );
   scene.add(particles);
 
   let menuOpen = false;
   let pinchActive = false;
   let pinchEnergy = 0;
+  let accentColor = 0xbab64a;
+  let pulseColor = 0xd4d05f;
 
   const resize = () => {
     const w = window.innerWidth;
@@ -92,8 +95,8 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
     group.scale.setScalar(s);
 
     const mat = outer.material as THREE.LineBasicMaterial;
-    mat.opacity = 0.15 + (menuOpen ? 0.12 : 0) + pinchEnergy * 0.25;
-    mat.color.setHex(pinchEnergy > 0.5 ? 0x58ffb0 : 0x27bfe8);
+    mat.opacity = 0.10 + (menuOpen ? 0.06 : 0) + pinchEnergy * 0.10;
+    mat.color.setHex(pinchEnergy > 0.5 ? pulseColor : accentColor);
 
     renderer.render(scene, camera);
     requestAnimationFrame(animate);
@@ -106,6 +109,15 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
     },
     setPinch(active: boolean) {
       pinchActive = active;
+    },
+    setTheme(theme: string) {
+      const bpsr = theme === "bpsr";
+      accentColor = bpsr ? 0x78aeda : 0xbab64a;
+      pulseColor = bpsr ? 0xa2d0f4 : 0xd4d05f;
+      outer.material.color.setHex(accentColor);
+      inner.material.color.setHex(bpsr ? 0x27405a : 0x494722);
+      ring.material.color.setHex(bpsr ? 0x6d9fc7 : 0xc4c04f);
+      particles.material.color.setHex(bpsr ? 0x91b9d8 : 0xaaa64b);
     },
   };
 }

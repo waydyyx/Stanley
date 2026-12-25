@@ -26,7 +26,8 @@ BEAM_SIZE = 5
 STT_MODEL_CHOICES = ("small", "medium", "large-v3-turbo")
 PROJECT_VOCABULARY = (
     "Stanley, Dylan, scène 3D, cube, sphère, cylindre, cône, tore, plan, "
-    "LAB, AR CAM, AR SCREEN, Blender, modèle procédural, ancrage, hiérarchie"
+    "LAB, AR CAM, AR SCREEN, Blender, modèle procédural, ancrage, hiérarchie, "
+    "forêt, arbres, planter, placer, à côté, devant, derrière, regrouper, décorer, plusieurs"
 )
 
 
@@ -197,8 +198,8 @@ class WhisperSTT:
         uncertain = bool(
             text
             and (
-                (avg_logprob is not None and avg_logprob < -0.85)
-                or (max_no_speech is not None and max_no_speech > 0.60)
+                (avg_logprob is not None and avg_logprob < -1.05)
+                or (max_no_speech is not None and max_no_speech > 0.72)
             )
         )
         return STTResult(

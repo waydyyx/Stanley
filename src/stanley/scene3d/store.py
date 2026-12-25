@@ -115,7 +115,7 @@ def _vec3(value: Any, label: str = "vecteur", default: list[float] | None = None
     return out
 
 
-def _color(value: Any, default: str = "#3fe3ff") -> str:
+def _color(value: Any, default: str = "#c5c24d") -> str:
     if value is None:
         return default
     raw = _norm(value)
@@ -248,7 +248,7 @@ class SceneStore:
             raise Scene3DError("echelle_positive_requise")
         mat_in = item.get("material") if isinstance(item.get("material"), dict) else {}
         material = {
-            "color": _color(mat_in.get("color", item.get("color")), "#3fe3ff"),
+            "color": _color(mat_in.get("color", item.get("color")), "#c5c24d"),
             "metalness": max(0.0, min(1.0, _finite(mat_in.get("metalness", 0.1), "metalness"))),
             "roughness": max(0.0, min(1.0, _finite(mat_in.get("roughness", 0.55), "roughness"))),
             "opacity": max(0.05, min(1.0, _finite(mat_in.get("opacity", 1.0), "opacity"))),
@@ -539,7 +539,7 @@ class SceneStore:
     @staticmethod
     def _default_material(color: Any = None, **overrides: Any) -> dict[str, Any]:
         mat = {
-            "color": _color(color, "#3fe3ff"),
+            "color": _color(color, "#c5c24d"),
             "metalness": 0.1,
             "roughness": 0.55,
             "opacity": 1.0,
@@ -557,6 +557,143 @@ class SceneStore:
                 elif key == "emissive_intensity":
                     mat[key] = max(0.0, min(5.0, _finite(overrides[key], key)))
         return mat
+
+    # ---------------------------------------------------------- placement
+    @staticmethod
+    def _local_bounds_from_parts(parts: list[dict[str, Any]]) -> tuple[float, float, float, float]:
+        """Emprise XZ locale (minx, maxx, minz, maxz) d'une liste de pièces."""
+        boxes: list[tuple[float, float, float, float]] = []
+        for part in parts:
+            pos = part.get("position") or [0.0, 0.0, 0.0]
+            size = part.get("size") or [1.0, 1.0, 1.0]
+            scale = part.get("scale") or [1.0, 1.0, 1.0]
+            if not (isinstance(pos, (list, tuple)) and len(pos) >= 3):
+                pos = [float(pos.get(k, 0.0)) for k in ("x", "y", "z")] if isinstance(pos, dict) else [0.0, 0.0, 0.0]
+            if not (isinstance(size, (list, tuple)) and len(size) >= 3):
+                size = [1.0, 1.0, 1.0]
+            if not (isinstance(scale, (list, tuple)) and len(scale) >= 3):
+                scale = [1.0, 1.0, 1.0]
+            hx = abs(float(size[0]) * float(scale[0])) / 2.0
+            hz = abs(float(size[2]) * float(scale[2])) / 2.0
+            cx, cz = float(pos[0]), float(pos[2])
+            boxes.append((cx - hx, cx + hx, cz - hz, cz + hz))
+        if not boxes:
+            return (-0.5, 0.5, -0.5, 0.5)
+        return (
+            min(b[0] for b in boxes), max(b[1] for b in boxes),
+            min(b[2] for b in boxes), max(b[3] for b in boxes),
+        )
+
+    def _object_world_bounds_locked(
+        self,
+        obj: dict[str, Any],
+        by_parent: dict[int, list[dict[str, Any]]],
+        origin: tuple[float, float, float],
+        parent_scale: tuple[float, float, float],
+        stack: set[int],
+    ) -> tuple[float, float, float, float] | None:
+        oid = int(obj["id"])
+        if oid in stack:
+            return None
+        pos = obj.get("position") or [0.0, 0.0, 0.0]
+        scl = obj.get("scale") or [1.0, 1.0, 1.0]
+        center = (origin[0] + parent_scale[0] * float(pos[0]),
+                  origin[1] + parent_scale[1] * float(pos[1]),
+                  origin[2] + parent_scale[2] * float(pos[2]))
+        wscale = (parent_scale[0] * float(scl[0]), parent_scale[1] * float(scl[1]), parent_scale[2] * float(scl[2]))
+        children = by_parent.get(oid, [])
+        if children:
+            child_boxes = []
+            for child in children:
+                box = self._object_world_bounds_locked(child, by_parent, center, wscale, stack | {oid})
+                if box is not None:
+                    child_boxes.append(box)
+            if child_boxes:
+                return (
+                    min(b[0] for b in child_boxes), max(b[1] for b in child_boxes),
+                    min(b[2] for b in child_boxes), max(b[3] for b in child_boxes),
+                )
+        size = obj.get("size") or [1.0, 1.0, 1.0]
+        hx = abs(float(size[0]) * wscale[0]) / 2.0
+        hz = abs(float(size[2]) * wscale[2]) / 2.0
+        return (center[0] - hx, center[0] + hx, center[2] - hz, center[2] + hz)
+
+    def _existing_footprints_locked(self) -> list[tuple[float, float, float, float]]:
+        by_parent: dict[int, list[dict[str, Any]]] = {}
+        ids = {int(o["id"]) for o in self._objects}
+        for obj in self._objects:
+            pid = obj.get("parent_id")
+            if pid is not None and int(pid) in ids:
+                by_parent.setdefault(int(pid), []).append(obj)
+        boxes: list[tuple[float, float, float, float]] = []
+        for obj in self._objects:
+            pid = obj.get("parent_id")
+            if pid is not None and int(pid) in ids:
+                continue
+            box = self._object_world_bounds_locked(obj, by_parent, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), set())
+            if box is not None:
+                boxes.append(box)
+        return boxes
+
+    @staticmethod
+    def _footprint_at(
+        local: tuple[float, float, float, float],
+        scale: Any,
+        x: float,
+        z: float,
+    ) -> tuple[float, float, float, float]:
+        scl = scale if isinstance(scale, (list, tuple)) and len(scale) >= 3 else [1.0, 1.0, 1.0]
+        sx, sz = abs(float(scl[0])), abs(float(scl[2]))
+        return (x + local[0] * sx, x + local[1] * sx, z + local[2] * sz, z + local[3] * sz)
+
+    @staticmethod
+    def _footprints_overlap(
+        a: tuple[float, float, float, float],
+        b: tuple[float, float, float, float],
+        margin: float,
+    ) -> bool:
+        return (
+            a[0] < b[1] + margin and a[1] > b[0] - margin
+            and a[2] < b[3] + margin and a[3] > b[2] - margin
+        )
+
+    def _resolve_free_base_locked(
+        self,
+        local_bounds: tuple[float, float, float, float],
+        base_scale: Any,
+        preferred: list[float] | tuple[float, float, float],
+        *,
+        margin: float = 0.5,
+    ) -> list[float]:
+        """Place une emprise au sol sans chevaucher les objets existants (XZ)."""
+        existing = self._existing_footprints_locked()
+        pref = [float(preferred[0]), float(preferred[1]), float(preferred[2])]
+        if not existing:
+            return pref
+        if not any(self._footprints_overlap(self._footprint_at(local_bounds, base_scale, pref[0], pref[2]), b, margin) for b in existing):
+            return pref
+        width = (local_bounds[1] - local_bounds[0]) * abs(float(base_scale[0]))
+        depth = (local_bounds[3] - local_bounds[2]) * abs(float(base_scale[2]))
+        step_x = max(1.5, width + margin + 0.35)
+        step_z = max(1.5, depth + margin + 0.35)
+        for ring in range(1, 33):
+            offsets: list[tuple[int, int]] = []
+            for ix in range(-ring, ring + 1):
+                offsets.append((ix, -ring))
+                offsets.append((ix, ring))
+            for iz in range(-ring + 1, ring):
+                offsets.append((-ring, iz))
+                offsets.append((ring, iz))
+            offsets.sort(key=lambda p: (p[0] * p[0] + p[1] * p[1], abs(p[0]), abs(p[1]), p[0], p[1]))
+            for ix, iz in offsets:
+                x = pref[0] + ix * step_x
+                z = pref[2] + iz * step_z
+                if not any(
+                    self._footprints_overlap(self._footprint_at(local_bounds, base_scale, x, z), b, margin)
+                    for b in existing
+                ):
+                    return [x, pref[1], z]
+        return [pref[0] + 33 * step_x, pref[1], pref[2]]
 
     # ---------------------------------------------------------- création
     def create_primitive(
@@ -591,6 +728,9 @@ class SceneStore:
             if parent is not None:
                 parent_obj = self._find_one_locked(parent)
                 parent_id = parent_obj["id"] if parent_obj else None
+            if parent_id is None and position is None:
+                local = self._local_bounds_from_parts([{"position": pos, "size": sz, "scale": scl}])
+                pos = self._resolve_free_base_locked(local, scl, pos)
             self._push_undo_locked()
             obj = self._new_object_locked(
                 {
@@ -631,7 +771,7 @@ class SceneStore:
         if sf <= 0:
             raise Scene3DError("facteur_echelle_invalide")
         base_scale = [v * sf for v in base_scale]
-        main_color = _color(color, "#3fe3ff")
+        main_color = _color(color, "#c5c24d")
         parts: list[dict[str, Any]] = []
         detailed = build_detailed_template(tpl, main_color)
         if detailed is not None:
@@ -647,8 +787,8 @@ class SceneStore:
                 {"kind": "box", "suffix": "bras_droit", "position": [0.55, 1.05, 0], "size": [0.18, 0.75, 0.18], "color": main_color},
                 {"kind": "box", "suffix": "jambe_gauche", "position": [-0.2, 0.3, 0], "size": [0.22, 0.6, 0.24], "color": "#46515f"},
                 {"kind": "box", "suffix": "jambe_droite", "position": [0.2, 0.3, 0], "size": [0.22, 0.6, 0.24], "color": "#46515f"},
-                {"kind": "sphere", "suffix": "oeil_gauche", "position": [-0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#3fe3ff", "material": {"emissive": "#3fe3ff", "emissive_intensity": 1.2}},
-                {"kind": "sphere", "suffix": "oeil_droit", "position": [0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#3fe3ff", "material": {"emissive": "#3fe3ff", "emissive_intensity": 1.2}},
+                {"kind": "sphere", "suffix": "oeil_gauche", "position": [-0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#c5c24d", "material": {"emissive": "#c5c24d", "emissive_intensity": 1.2}},
+                {"kind": "sphere", "suffix": "oeil_droit", "position": [0.12, 1.82, 0.23], "size": [0.1, 0.1, 0.06], "color": "#c5c24d", "material": {"emissive": "#c5c24d", "emissive_intensity": 1.2}},
             ]
         elif tpl in ("piscine", "pool"):
             parts = [
@@ -745,7 +885,7 @@ class SceneStore:
         base_rot = _vec3(rotation, "rotation", [0.0, 0.0, 0.0])
         base_scale = _vec3(scale, "echelle", [1.0, 1.0, 1.0])
         group_name = (name or str((definition or {}).get("name") if isinstance(definition, dict) else "") or "modele").strip()[:60]
-        main_color = _color(color, "#3fe3ff")
+        main_color = _color(color, "#c5c24d")
         parts = report["parts"]
         with self._lock:
             if len(self._objects) + len(parts) + 1 > MAX_OBJECTS:
@@ -832,7 +972,7 @@ class SceneStore:
             self._push_undo_locked()
             children = []
             for part in extras:
-                pmat = self._default_material(part.get("color") or "#3fe3ff", **(part.get("material") or {}))
+                pmat = self._default_material(part.get("color") or "#c5c24d", **(part.get("material") or {}))
                 child = self._new_object_locked(
                     {
                         "kind": part["kind"],
@@ -1151,7 +1291,7 @@ class SceneStore:
             for obj in expanded:
                 mat = copy.deepcopy(obj["material"])
                 if "color" in overrides:
-                    mat["color"] = _color(overrides["color"], mat.get("color", "#3fe3ff"))
+                    mat["color"] = _color(overrides["color"], mat.get("color", "#c5c24d"))
                 if "metalness" in overrides:
                     mat["metalness"] = max(0.0, min(1.0, _finite(overrides["metalness"], "metalness")))
                 if "roughness" in overrides:
@@ -1406,7 +1546,7 @@ class SceneStore:
                     if value is None:
                         continue
                     if key == "color":
-                        mat["color"] = _color(value, mat.get("color", "#3fe3ff"))
+                        mat["color"] = _color(value, mat.get("color", "#c5c24d"))
                     elif key in ("metalness", "roughness"):
                         mat[key] = max(0.0, min(1.0, _finite(value, key)))
                     elif key == "opacity":
@@ -1416,7 +1556,7 @@ class SceneStore:
                     elif key == "emissive_intensity":
                         mat["emissive_intensity"] = max(0.0, min(5.0, _finite(value, "emissive_intensity")))
             if color is not None:
-                mat["color"] = _color(color, mat.get("color", "#3fe3ff"))
+                mat["color"] = _color(color, mat.get("color", "#c5c24d"))
             obj["material"] = mat
             obj["updated_at"] = _now_iso()
             changed = copy.deepcopy(obj)

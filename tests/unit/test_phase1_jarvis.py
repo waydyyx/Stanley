@@ -63,10 +63,32 @@ def test_b4_spontaneous_default_and_prefs_migration(tmp_path, monkeypatch):
     assert loaded.vision.camera_index == 0
     assert loaded.agent.spontaneous_enabled is False
     assert loaded.audio.input_device == 1
+    assert loaded.audio.silence_ms == 2500
+    assert loaded.audio.max_record_s == 60.0
     written = json.loads(prefs.read_text(encoding="utf-8"))
     assert written["agent"]["spontaneous_enabled"] is False
     assert written["vision"]["camera_index"] == 0
-    assert written["prefs_version"] == 1
+    assert written["audio"]["silence_ms"] == 2500
+    assert written["audio"]["max_record_s"] == 60.0
+    assert written["prefs_version"] == 2
+
+
+def test_prefs_v2_keeps_custom_audio_values(tmp_path, monkeypatch):
+    prefs = tmp_path / "prefs.json"
+    prefs.write_text(
+        json.dumps(
+            {
+                "prefs_version": 2,
+                "audio": {"silence_ms": 900, "max_record_s": 12.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "PREFS_PATH", prefs)
+    monkeypatch.setattr(config, "_cache", None)
+    loaded = config.load_settings()
+    assert loaded.audio.silence_ms == 900
+    assert loaded.audio.max_record_s == 12.0
 
 
 def test_voice_level_published_around_tts():
@@ -97,7 +119,7 @@ def test_voice_level_published_around_tts():
 # ---------------------------------------------------------------------------
 def test_b1_audio_defaults_and_bounds():
     a = AudioSettings()
-    assert a.silence_ms == 1200
+    assert a.silence_ms == 2500
     assert a.max_record_s == 60.0
     with pytest.raises(ValidationError):
         AudioSettings(silence_ms=100)
@@ -169,6 +191,84 @@ def test_b1_voice_calibration_and_silence_end():
     status = svc.get_status()
     assert status["silence_ms"] == 1200
     assert status["max_record_s"] == 60.0
+
+
+def test_voice_waits_long_pause_before_ending_capture():
+    settings = Settings(audio=AudioSettings(silence_ms=2500, max_record_s=60.0))
+    svc, bus, _ = _voice(settings)
+    with svc._lock:
+        svc.state = "listening"
+        svc._wake_mode = True
+        svc._capture = []
+        svc._capture_started = time.perf_counter()
+        svc._speech_seen = True
+        svc._last_voice = time.perf_counter() - 1.0
+    svc._on_audio(np.zeros((4800, 1), dtype=np.float32), 4800, None, None)
+    assert svc.state == "listening"
+    with svc._lock:
+        svc._last_voice = time.perf_counter() - 2.6
+    svc._on_audio(np.zeros((4800, 1), dtype=np.float32), 4800, None, None)
+    assert svc.state == "transcribing"
+    assert any(e.get("reason") == "silence" for e in bus.events if e.get("type") == "voice_state")
+
+
+def test_voice_pre_roll_keeps_beginning_and_wake_heard_during_followup():
+    settings = Settings(audio=AudioSettings(silence_ms=2500, max_record_s=60.0))
+    svc, bus, _ = _voice(settings)
+
+    class _FakeWake:
+        enabled = True
+        method = "vosk"
+
+        def __init__(self):
+            self.calls = 0
+            self.detections = 0
+
+        def feed(self, samples):
+            self.calls += 1
+            if self.calls == 2:
+                self.detections += 1
+                return True
+            return False
+
+        def reset(self):
+            pass
+
+    fake_wake = _FakeWake()
+    svc.wake = fake_wake
+    svc.state = "idle"
+    svc._play_ack = lambda: None
+    block = np.full((4800, 1), 0.08, dtype=np.float32)
+    svc._on_audio(block, 4800, None, None)
+    assert svc.state == "idle"
+    svc._on_audio(block, 4800, None, None)
+    assert svc.state == "listening"
+    assert len(svc._capture) >= 2
+    assert svc._speech_seen is True
+    # Pendant la fenêtre de suivi, le wake word est toujours écouté.
+    svc2, _, _ = _voice(settings)
+    fake2 = _FakeWake()
+    svc2.wake = fake2
+    svc2.state = "idle"
+    svc2._play_ack = lambda: None
+    svc2._followup_until = time.perf_counter() + 8.0
+    svc2._on_audio(np.zeros((4800, 1), dtype=np.float32), 4800, None, None)
+    assert fake2.calls == 1
+
+
+def test_voice_process_audio_uses_captured_had_speech_flag():
+    settings = Settings(audio=AudioSettings(silence_ms=2500))
+    svc, bus, _ = _voice(settings)
+
+    class _SttMustNotRun:
+        def transcribe(self, samples):
+            raise AssertionError("Whisper ne doit pas tourner sur du silence")
+
+    svc.stt = _SttMustNotRun()
+    svc._speech_seen = True  # état mutable réinitialisé entre-temps
+    run(svc._process_audio([np.ones(4800, dtype=np.float32)], 48000, had_speech=False))
+    assert svc.state == "idle"
+    assert not any(e.get("type") == "assistant_transcript" for e in bus.events)
 
 
 def test_b1_voice_max_record_and_resampling():

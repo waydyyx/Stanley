@@ -9,6 +9,7 @@ Fil de vie d'une interaction :
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 import re
 import threading
@@ -61,6 +62,8 @@ class VoiceService:
         self._ptt = False
         self._wake_mode = False
         self._capture: list[np.ndarray] = []
+        # Pré-roll : garde le début de la demande prononcée juste avant le réveil.
+        self._pre_roll: deque[np.ndarray] = deque(maxlen=15)
         self._capture_started = 0.0
         self._last_voice = 0.0
         self._speech_seen = False
@@ -232,20 +235,24 @@ class VoiceService:
             elif self.state == "idle":
                 exp = self._settings_provider().experience
                 now = time.perf_counter()
-                if exp.followup_window_s > 0 and self._followup_until > now:
-                    threshold = adaptive_vad_threshold(audio.vad_threshold, self._noise_floor)
-                    if level >= max(threshold * 1.5, 0.012):
-                        # Conversation de suivi : pas besoin de répéter « Stanley ».
-                        self._followup_until = 0.0
-                        self._begin_capture_locked(wake=True)
-                        self._wake_mode = True
-                        self._set_state("listening", followup=True)
-                        return
-                elif self.wake is not None and self.wake.enabled:
+                self._pre_roll.append(block)
+                threshold = adaptive_vad_threshold(audio.vad_threshold, self._noise_floor)
+                if (
+                    exp.followup_window_s > 0
+                    and self._followup_until > now
+                    and level >= max(threshold * 1.5, 0.012)
+                ):
+                    # Conversation de suivi : pas besoin de répéter « Stanley ».
+                    self._followup_until = 0.0
+                    self._begin_capture_locked(wake=True, pre_roll=True)
+                    self._set_state("listening", followup=True)
+                    return
+                # Le wake word reste écouté pendant la fenêtre de suivi.
+                if self.wake is not None and self.wake.enabled:
                     mono16 = resample(block, audio.sample_rate, audio.stt_rate)
                     if self.wake.feed(mono16):
                         self.log.info("Wake word détecté — écoute")
-                        self._begin_capture_locked(wake=True)
+                        self._begin_capture_locked(wake=True, pre_roll=True)
 
     # --------------------------------------------------------- commande PTT
     def ptt_down(self) -> None:
@@ -272,27 +279,40 @@ class VoiceService:
                 self._capture_started = time.perf_counter()
 
     # ----------------------------------------------------------- transitions
-    def _begin_capture_locked(self, *, wake: bool) -> None:
-        self._capture = []
+    def _begin_capture_locked(self, *, wake: bool, pre_roll: bool = False) -> None:
+        if pre_roll and self._pre_roll:
+            self._capture = list(self._pre_roll)
+            self._speech_seen = True
+            self._last_voice = time.perf_counter()
+        else:
+            self._capture = []
+            self._speech_seen = False
+            self._last_voice = 0.0
+        self._pre_roll.clear()
         self._wake_mode = wake
-        self._speech_seen = False
         self._capture_started = time.perf_counter()
-        self._last_voice = 0.0
         self._set_state("listening")
         if wake:
+            if self.wake is not None:
+                self.wake.reset()
             self._play_ack()
 
     def _finish_capture_locked(self, reason: str) -> None:
         audio = self._capture
+        had_speech = bool(self._speech_seen)
         rate = self._settings_provider().audio.sample_rate
         self._capture = []
+        self._speech_seen = False
         self._set_state("transcribing", reason=reason)
         loop = self._loop
         if loop is not None:
-            loop.call_soon_threadsafe(lambda: loop.create_task(self._process_audio(audio, rate)))
+            loop.call_soon_threadsafe(
+                lambda: loop.create_task(self._process_audio(audio, rate, had_speech=had_speech))
+            )
 
     def _cancel_capture_locked(self, reason: str) -> None:
         self._capture = []
+        self._pre_roll.clear()
         self._speech_seen = False
         self._set_state("idle", note=reason)
         if self.wake is not None:
@@ -308,7 +328,9 @@ class VoiceService:
             return "no"
         return "other"
 
-    async def _process_audio(self, chunks: list[np.ndarray], rate: int) -> None:
+    async def _process_audio(
+        self, chunks: list[np.ndarray], rate: int, *, had_speech: bool = True
+    ) -> None:
         try:
             if not chunks:
                 self._set_state("idle")
@@ -317,7 +339,7 @@ class VoiceService:
             stt_rate = float(self._settings_provider().audio.stt_rate)
             mono16 = resample(raw, rate, int(stt_rate))
             # Vrai contenu parlé ? (évite de lancer Whisper sur du silence)
-            if not self._speech_seen or mono16.size < 1600:
+            if not had_speech or mono16.size < 1600:
                 self._set_state("idle", note="trop court")
                 return
             result = await asyncio.to_thread(self.stt.transcribe, mono16)
@@ -497,6 +519,7 @@ class VoiceService:
             self._ptt = False
             if self.state == "listening":
                 self._capture = []
+                self._pre_roll.clear()
             self.tts.stop()
             self._set_state("idle", reason=reason, paused=True)
         return {"ok": True, "paused": True, "state": self.state}

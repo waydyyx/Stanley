@@ -1,5 +1,5 @@
 import "./style.css";
-import { initBackground } from "./bg";
+import { initBackground, type BackgroundHandle } from "./bg";
 import { createNotes } from "./notes";
 import { createScene3D, Scene3DApi } from "./scene3d";
 import { createSettings, formatSettingsError } from "./settings";
@@ -228,6 +228,7 @@ const agentStateText = el<HTMLElement>("agent-state-text");
 const agentLedText = el<HTMLElement>("agent-led-text");
 const visualMemoryList = el<HTMLUListElement>("visual-memory-list");
 let agentEmergency = false;
+let backgroundHandle: BackgroundHandle | null = null;
 
 const pagesEl = el<HTMLElement>("pages");
 
@@ -816,7 +817,10 @@ function closeSettingsModal(): void {
 
 function applyAppearance(appearance?: { theme?: string; animations?: boolean; hologram?: boolean }): void {
   const root = document.documentElement;
-  root.dataset.theme = appearance?.theme === "light" ? "light" : "dark";
+  const theme = ["dark", "light", "bpsr"].includes(appearance?.theme || "") ? appearance?.theme || "dark" : "dark";
+  root.dataset.theme = theme;
+  backgroundHandle?.setTheme(theme);
+  holoMod?.setTheme(theme);
   root.classList.toggle("animations-off", appearance?.animations === false);
   holoMod?.setEnabled(appearance?.hologram !== false);
 }
@@ -1585,10 +1589,12 @@ function stopAnchorPoll() {
 // ---------------------------------------------------------------------------
 // Démarrage
 // ---------------------------------------------------------------------------
-const bg = initBackground(el<HTMLCanvasElement>("bg"));
-(window as any).bg = bg;
+backgroundHandle = initBackground(el<HTMLCanvasElement>("bg"));
+backgroundHandle.setTheme(document.documentElement.dataset.theme || "dark");
+(window as any).bg = backgroundHandle;
 holoMod = createHologram({ isAssistantPage: () => currentPage === "assistant" });
 holoMod.init();
+holoMod.setTheme(document.documentElement.dataset.theme || "dark");
 const scenePanels = createScenePanels({ onChange: () => scene3dMod?.resize?.() });
 scenePanels.init();
 buildMenu();
