@@ -5,6 +5,7 @@ import { createScene3D, Scene3DApi } from "./scene3d";
 import { createSettings, formatSettingsError } from "./settings";
 import { createAssistant } from "./assistant";
 import { createHologram, type HologramController } from "./hologram";
+import { createScenePanels } from "./panels";
 
 // ---------------------------------------------------------------------------
 // Types des messages serveur
@@ -1588,6 +1589,8 @@ const bg = initBackground(el<HTMLCanvasElement>("bg"));
 (window as any).bg = bg;
 holoMod = createHologram({ isAssistantPage: () => currentPage === "assistant" });
 holoMod.init();
+const scenePanels = createScenePanels({ onChange: () => scene3dMod?.resize?.() });
+scenePanels.init();
 buildMenu();
 renderFingers();
 layoutMenu();

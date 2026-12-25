@@ -168,37 +168,49 @@
                     <button class="mode-btn" data-mode="ar_cam">AR CAM</button>
                     <button class="mode-btn" data-mode="ar_screen">AR SCREEN</button>
                   </div>
-                  <div class="prim-group">
-                    <span class="toolbar-label">Ajouter</span>
-                    <button class="prim-btn" data-kind="box">Cube</button>
-                    <button class="prim-btn" data-kind="sphere">Sphère</button>
-                    <button class="prim-btn" data-kind="cylinder">Cylindre</button>
-                    <button class="prim-btn" data-kind="cone">Cône</button>
-                    <button class="prim-btn" data-kind="plane">Plan</button>
-                    <button class="prim-btn" data-kind="torus">Tore</button>
+                  <button type="button" class="ghost small scene-drawer-toggle" id="btn-scene-left-toggle" aria-controls="scene-left-panel" aria-expanded="false">☰ Hiérarchie</button>
+                  <button type="button" class="ghost small scene-drawer-toggle" id="btn-scene-right-toggle" aria-controls="scene-right-panel" aria-expanded="false">Propriétés ☰</button>
+                  <div class="scene-toolbar-secondary" id="scene-toolbar-secondary">
+                    <div class="prim-group">
+                      <span class="toolbar-label">Ajouter</span>
+                      <button class="prim-btn" data-kind="box">Cube</button>
+                      <button class="prim-btn" data-kind="sphere">Sphère</button>
+                      <button class="prim-btn" data-kind="cylinder">Cylindre</button>
+                      <button class="prim-btn" data-kind="cone">Cône</button>
+                      <button class="prim-btn" data-kind="plane">Plan</button>
+                      <button class="prim-btn" data-kind="torus">Tore</button>
+                    </div>
+                    <div class="action-group">
+                      <button id="btn-scene-undo" class="ghost">↩ Annuler</button>
+                      <button id="btn-scene-redo" class="ghost">↪ Rétablir</button>
+                      <button id="btn-scene-save" class="ghost">💾 Sauvegarder</button>
+                      <button id="btn-scene-load" class="ghost">📂 Charger</button>
+                      <button id="btn-scene-new" class="ghost">🆕 Nouvelle</button>
+                      <button id="btn-scene-import" class="ghost">⬆ Import GLB/OBJ</button>
+                      <button id="btn-scene-export" class="ghost">⬇ Export GLB</button>
+                      <button id="btn-scene-trash" class="ghost danger" title="Supprimer la sélection (Suppr)">🗑 Supprimer</button>
+                      <button id="btn-scene-clear" class="ghost danger" title="Vider la scène">🧹 Vider</button>
+                    </div>
+                    <div class="anchor-badge" id="scene-anchor-badge" title="Ancrage ArUco">
+                      <span class="anchor-dot"></span><span id="anchor-label">Ancrage : –</span>
+                    </div>
                   </div>
-                  <div class="action-group">
-                    <button id="btn-scene-undo" class="ghost">↩ Annuler</button>
-                    <button id="btn-scene-redo" class="ghost">↪ Rétablir</button>
-                    <button id="btn-scene-save" class="ghost">💾 Sauvegarder</button>
-                    <button id="btn-scene-load" class="ghost">📂 Charger</button>
-                    <button id="btn-scene-new" class="ghost">🆕 Nouvelle</button>
-                    <button id="btn-scene-import" class="ghost">⬆ Import GLB/OBJ</button>
-                    <button id="btn-scene-export" class="ghost">⬇ Export GLB</button>
-                    <button id="btn-scene-trash" class="ghost danger" title="Supprimer la sélection (Suppr)">🗑 Supprimer</button>
-                    <button id="btn-scene-clear" class="ghost danger" title="Vider la scène">🧹 Vider</button>
-                  </div>
-                  <div class="anchor-badge" id="scene-anchor-badge" title="Ancrage ArUco">
-                    <span class="anchor-dot"></span><span id="anchor-label">Ancrage : –</span>
-                  </div>
+                  <button type="button" class="ghost small scene-toolbar-more" id="btn-scene-toolbar-more" aria-controls="scene-toolbar-secondary" aria-expanded="true" title="Afficher/masquer les actions secondaires">⋯ Masquer</button>
                 </div>
                 <div class="scene3d-split">
-                  <div class="scene3d-left">
-                    <div class="block-head"><span>Hiérarchie</span></div>
-                    <div id="scene-hierarchy" class="scene-hierarchy"></div>
-                    <div class="block-head" style="margin-top:10px;"><span>Bibliothèque</span></div>
-                    <div id="scene-library-list" class="scene-library"></div>
-                  </div>
+                  <aside class="scene3d-left panel-side" id="scene-left-panel" data-panel="left" aria-label="Hiérarchie et bibliothèque">
+                    <button type="button" class="scene-panel-rail" id="btn-scene-left-rail" aria-controls="scene-left-body" aria-expanded="false" title="Déplier la hiérarchie">▸ Hiérarchie</button>
+                    <div class="scene-panel-body" id="scene-left-body">
+                      <div class="scene-panel-head">
+                        <div class="block-head"><span>Hiérarchie</span></div>
+                        <button type="button" class="scene-panel-collapse" id="btn-scene-left-collapse" aria-controls="scene-left-body" aria-expanded="true" title="Réduire en rail">◀</button>
+                      </div>
+                      <div id="scene-hierarchy" class="scene-hierarchy"></div>
+                      <div class="block-head" style="margin-top:10px;"><span>Bibliothèque</span></div>
+                      <div id="scene-library-list" class="scene-library"></div>
+                    </div>
+                  </aside>
+                  <div class="scene-splitter" id="scene-splitter-left" data-splitter="left" role="separator" aria-orientation="vertical" aria-label="Redimensionner le panneau gauche" aria-valuemin="180" aria-valuemax="520" aria-valuenow="260" tabindex="0"></div>
                   <div class="scene3d-center">
                     <div id="scene3d-viewport" class="scene3d-viewport">
                       <div id="scene-ar-panel" class="scene-ar-panel" hidden>
@@ -215,12 +227,20 @@
                       Pincement : sélectionner · Main ouverte : déplacer · Pouce/index écarté : redimensionner
                     </div>
                   </div>
-                  <div class="scene3d-right">
-                    <div class="block-head"><span>Propriétés</span></div>
-                    <div id="scene-properties" class="scene-properties">
-                      <div class="prop-empty">Aucun objet sélectionné.</div>
+                  <div class="scene-splitter" id="scene-splitter-right" data-splitter="right" role="separator" aria-orientation="vertical" aria-label="Redimensionner le panneau droit" aria-valuemin="200" aria-valuemax="560" aria-valuenow="300" tabindex="0"></div>
+                  <aside class="scene3d-right panel-side" id="scene-right-panel" data-panel="right" aria-label="Propriétés">
+                    <button type="button" class="scene-panel-rail" id="btn-scene-right-rail" aria-controls="scene-right-body" aria-expanded="false" title="Déplier les propriétés">Propriétés ◂</button>
+                    <div class="scene-panel-body" id="scene-right-body">
+                      <div class="scene-panel-head">
+                        <div class="block-head"><span>Propriétés</span></div>
+                        <button type="button" class="scene-panel-collapse" id="btn-scene-right-collapse" aria-controls="scene-right-body" aria-expanded="true" title="Réduire en rail">▶</button>
+                      </div>
+                      <div id="scene-properties" class="scene-properties">
+                        <div class="prop-empty">Aucun objet sélectionné.</div>
+                      </div>
                     </div>
-                  </div>
+                  </aside>
+                  <div id="scene-drawer-backdrop" class="scene-drawer-backdrop" hidden></div>
                 </div>
               </div>
             </section>

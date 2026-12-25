@@ -155,6 +155,7 @@ export function createScene3D(
 ): Scene3DInstance {
   let disposed = false;
   let camImg: HTMLImageElement | null = null;
+  let viewportObserver: ResizeObserver | null = null;
   let api: Scene3DApi | null = opts.api ?? null;
   let currentMode = "lab";
   let lastState: Scene3DState | null = null;
@@ -252,6 +253,10 @@ export function createScene3D(
     scene.add(transformControls.getHelper());
     document.getElementById("scene3d-loading")?.remove();
     window.addEventListener("resize", onResize);
+    if (typeof ResizeObserver !== "undefined") {
+      viewportObserver = new ResizeObserver(() => onResize());
+      viewportObserver.observe(viewportEl);
+    }
     onResize();
     animate();
   }
@@ -259,6 +264,8 @@ export function createScene3D(
   function dispose() {
     disposed = true;
     window.removeEventListener("resize", onResize);
+    viewportObserver?.disconnect();
+    viewportObserver = null;
     stopARVideo();
     stopARScreenPanel();
     transformControls.detach();
