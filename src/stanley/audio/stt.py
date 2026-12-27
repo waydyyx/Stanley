@@ -7,8 +7,10 @@ Aucun audio n'est envoyé à l'extérieur.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -33,11 +35,15 @@ PROJECT_VOCABULARY = (
 
 
 def gpu_available() -> bool:
-    """Indique si CTranslate2 voit au moins un GPU CUDA, sans lever d'erreur."""
+    """Indique si CTranslate2 voit un GPU CUDA utilisable (DLL cuBLAS présente sous Windows)."""
     try:
         import ctranslate2
 
-        return int(ctranslate2.get_cuda_device_count()) > 0
+        if int(ctranslate2.get_cuda_device_count()) <= 0:
+            return False
+        if os.name == "nt":
+            ctypes.WinDLL("cublas64_12.dll")
+        return True
     except Exception:  # noqa: BLE001
         return False
 
@@ -116,7 +122,7 @@ class WhisperSTT:
 
     def _candidates(self) -> list[tuple[str, str]]:
         if self.device == "auto":
-            return [("cuda", "float16"), ("cpu", "int8")]
+            return [("cuda", "float16"), ("cpu", "int8")] if gpu_available() else [("cpu", "int8")]
         if self.device == "cuda":
             return [("cuda", "float16"), ("cpu", "int8")]
         return [("cpu", self.compute_type)]

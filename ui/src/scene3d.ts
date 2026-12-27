@@ -17,6 +17,7 @@ import { TransformControls } from "three/examples/jsm/controls/TransformControls
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 
 const PRIMITIVE_SIZES: Record<string, [number, number, number]> = {
   box: [1, 1, 1],
@@ -157,6 +158,10 @@ function matFrom(obj: Scene3DObject): THREE.Material {
       if (onLoaded && !onLoaded()) return;
       const box = new THREE.Box3().setFromObject(rootObj);
       if (!box.isEmpty()) {
+        const size = box.getSize(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z);
+        if (maxDim > 0) rootObj.scale.multiplyScalar(2.4 / maxDim);
+        box.setFromObject(rootObj);
         const center = box.getCenter(new THREE.Vector3());
         rootObj.position.sub(new THREE.Vector3(center.x, box.min.y, center.z));
       }
@@ -255,7 +260,14 @@ export function createScene3D(
   renderer.setSize(viewportEl.clientWidth || 400, viewportEl.clientHeight || 300);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.15;
   viewportEl.appendChild(renderer.domElement);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environment = envTex;
+  pmrem.dispose();
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
@@ -589,6 +601,8 @@ export function createScene3D(
     while (scene.children.length > 0) scene.remove(scene.children[0]);
     objectsMap.clear();
     lightsMap.clear();
+    envTex.dispose();
+    scene.environment = null;
     renderer.dispose();
     controls.dispose();
     transformControls.dispose();

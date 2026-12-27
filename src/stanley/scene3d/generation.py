@@ -227,7 +227,7 @@ class ProceduralBackend(GenerationBackend):
     def _infer_template(self, prompt: str) -> str | None:
         low = _norm(prompt)
         for template, keywords in self.TEMPLATE_KEYWORDS:
-            if any(_norm(k) in low for k in keywords):
+            if any(re.search(rf"\b{re.escape(_norm(k))}\b", low) for k in keywords):
                 return template
         return None
 

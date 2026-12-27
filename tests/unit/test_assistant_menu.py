@@ -14,6 +14,10 @@ from stanley.controller import MenuController
 from stanley.memory.store import MemoryStore
 
 
+from stanley.vision.camera_manager import CameraManager
+from stanley.vision.camera_ptz import UvcCameraController
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -26,7 +30,7 @@ def env_parts(tmp_path):
     return bus, store, menu
 
 
-def make_assistant(env_parts, gaze=None, scene=None, scene_library=None):
+def make_assistant(env_parts, gaze=None, scene=None, scene_library=None, camera=None):
     bus, store, menu = env_parts
 
     class FakeLLM:
@@ -37,7 +41,7 @@ def make_assistant(env_parts, gaze=None, scene=None, scene_library=None):
         store, bus, menu,
         logger=logging.getLogger("test"),
         llm_chat=FakeLLM(),
-        gaze=gaze, scene=scene, scene_library=scene_library,
+        gaze=gaze, scene=scene, scene_library=scene_library, camera=camera,
     )
 
 
@@ -121,6 +125,13 @@ def test_regarde_me_non_trouve(env_parts):
     assert reply.action == "look_at_user_not_found"
 
 
+def test_oriente_camera_sur_moi_et_viens_me_chercher(env_parts):
+    gaze = FakeGaze({"ok": True, "found": True, "centered": True})
+    assistant = make_assistant(env_parts, gaze=gaze)
+    assert run(assistant.handle_text("oriente la caméra sur moi")).action == "look_at_user"
+    assert run(assistant.handle_text("viens me chercher")).action == "look_at_user"
+
+
 def test_scene_undo_redo(env_parts):
     scene = FakeScene()
     assistant = make_assistant(env_parts, scene=scene)
@@ -187,3 +198,81 @@ def test_ai_note_action_local():
     assert result["ok"]
     assert result["local"] is True
     assert result["count"] == 1
+
+
+def test_camera_turn_90_droite_et_gauche(env_parts):
+    cam = CameraManager(UvcCameraController())
+    assistant = make_assistant(env_parts, camera=cam)
+
+    r1 = run(assistant.handle_text("pivote de 90 degrés à droite"))
+    assert r1.action == "camera_turned"
+    assert cam.position.pan == pytest.approx(-90.0)
+
+    cam.controller.home()
+    r2 = run(assistant.handle_text("pivote de 90 degrés à gauche"))
+    assert r2.action == "camera_turned"
+    assert cam.position.pan == pytest.approx(90.0)
+
+
+def test_camera_turn_180_depuis_butee_et_depuis_centre(env_parts):
+    cam = CameraManager(UvcCameraController())
+    assistant = make_assistant(env_parts, camera=cam)
+
+    cam.controller.move_to(pan=90.0)
+    r1 = run(assistant.handle_text("pivote de 180 degrés"))
+    assert r1.action == "camera_turned"
+    assert cam.position.pan == pytest.approx(-90.0)
+    assert r1.data["limit_reached"] is False
+
+    cam.controller.home()
+    r2 = run(assistant.handle_text("pivote de 180 degrés à droite"))
+    assert r2.action == "camera_turned"
+    assert cam.position.pan == pytest.approx(-90.0)
+    assert r2.data["limit_reached"] is True
+    assert "butée" in r2.text.lower()
+
+
+def test_camera_turn_max_droite_gauche_et_repetition(env_parts):
+    cam = CameraManager(UvcCameraController())
+    assistant = make_assistant(env_parts, camera=cam)
+
+    r1 = run(assistant.handle_text("tourne au maximum à droite"))
+    assert r1.action == "camera_turned"
+    assert cam.position.pan == pytest.approx(-90.0)
+
+    cam.controller.home()
+    r2 = run(assistant.handle_text("tourne au maximum au droite"))
+    assert r2.action == "camera_turned"
+    assert cam.position.pan == pytest.approx(-90.0)
+
+    r3 = run(assistant.handle_text("tourne au maximum à gauche"))
+    assert r3.action == "camera_turned"
+    assert cam.position.pan == pytest.approx(90.0)
+
+    r4 = run(assistant.handle_text("tourne au maximum à gauche"))
+    assert r4.action == "camera_turn_limit"
+    assert cam.position.pan == pytest.approx(90.0)
+
+
+def test_camera_turn_arret_urgence_bloque(env_parts):
+    cam = CameraManager(UvcCameraController())
+    cam.emergency_stop("test")
+    assistant = make_assistant(env_parts, camera=cam)
+
+    r = run(assistant.handle_text("pivote de 90 degrés à droite"))
+    assert r.action == "camera_turn_blocked"
+    assert cam.position.pan == pytest.approx(0.0)
+
+
+def test_camera_turn_ne_casse_pas_rotation_objet_3d(env_parts):
+    cam = CameraManager(UvcCameraController())
+    assistant = make_assistant(env_parts, camera=cam)
+
+    assert assistant._try_camera_turn("tourne le cube de 90 degrés") is None
+    assert cam.position.pan == pytest.approx(0.0)
+
+
+def test_camera_turn_looks_local():
+    assert Assistant._looks_local_or_service("pivote de 90 degrés à droite") is True
+    assert Assistant._looks_local_or_service("pivote de 180 degrés") is True
+    assert Assistant._looks_local_or_service("tourne au maximum à gauche") is True

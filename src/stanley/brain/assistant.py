@@ -46,8 +46,9 @@ _RE_MENU_CLOSE = re.compile(r"\b(ferme|cache|ferme[- ]moi)\s+le\s+menu\b", re.I)
 _RE_YES = re.compile(r"^\s*(oui|ouais|d'accord|ok|confirme|vas[- ]y|confirmer)\b", re.I)
 _RE_NO = re.compile(r"^\s*(non|niet|annule|pas\s+maintenant|stop)\b", re.I)
 _RE_LOOK_AT_ME = re.compile(
-    r"\b(regarde[- ]?moi|oriente\s+(?:la\s+)?cam[ée]ra\s+vers\s+moi|cadre\s+mon\s+visage|"
-    r"(?:re)?trouve[- ]?moi|centre[- ]?moi|tourne[- ]?toi\s+vers\s+moi|suis[- ]?moi|"
+    r"\b(regarde[- ]?moi|oriente\s+(?:la\s+)?cam[ée]ra\s+(?:vers|sur)\s+moi|cadre\s+mon\s+visage|"
+    r"(?:re)?trouve[- ]?moi|cherche[- ]?moi|viens\s+me\s+(?:chercher|trouver)|"
+    r"centre[- ]?moi|tourne[- ]?toi\s+vers\s+moi|suis[- ]?moi|"
     r"garde\s+un\s+oeil\s+sur\s+moi|ne\s+me\s+perds\s+pas\s+de\s+vue)\b",
     re.I,
 )
@@ -61,6 +62,31 @@ _RE_FOLLOW_OFF = re.compile(
     r"\b(?:arr[êe]te|stoppe|d[ée]sactive|coupe)\b.*\b(?:suivi|follow)\b|"
     r"\b(?:stop|fin)\s+(?:du\s+)?(?:suivi|follow)\b|"
     r"\b(?:ne\s+me\s+suis\s+plus|arr[êe]te\s+de\s+me\s+suivre)\b",
+    re.I,
+)
+_RE_CAMERA_TURN_MAX = re.compile(
+    r"\b(?:(?:fais\s+)?(?:tourner?|pivoter?)|oriente|regarde)"
+    r"(?:[- ]toi|\s+(?:la\s+)?cam[ée]ra)?\s+"
+    r"(?:"
+    r"(?:au\s+max(?:imum)?|[àa]\s+fond|compl[èe]tement|tout)\s+(?:[àa]|au|vers\s+la|vers)\s+(droite|gauche)"
+    r"|"
+    r"(?:[àa]|au|vers\s+la|vers)\s+(droite|gauche)\s+(?:au\s+max(?:imum)?|[àa]\s+fond|compl[èe]tement)"
+    r")\b",
+    re.I,
+)
+_RE_CAMERA_TURN_ANGLE = re.compile(
+    r"\b(?:"
+    r"(?:(?:fais\s+)?(?:tourner?|pivoter?)|oriente)(?:[- ]toi|\s+(?:la\s+)?cam[ée]ra)?\s+"
+    r"(?:"
+    r"(?:de\s+|d['’])?(?P<deg1>\d+(?:[.,]\d+)?)\s*(?:degr[ée]s?|°)(?:\s+(?:[àa]|au|vers\s+la|vers)\s+(?P<dir1>droite|gauche))?"
+    r"|"
+    r"(?:de\s+|d['’])(?P<deg2>\d+(?:[.,]\d+)?)\s+(?:[àa]|au|vers\s+la|vers)\s+(?P<dir2>droite|gauche)"
+    r"|"
+    r"(?:[àa]|au|vers\s+la|vers)\s+(?P<dir3>droite|gauche)\s+(?:de\s+|d['’])(?P<deg3>\d+(?:[.,]\d+)?)\s*(?:degr[ée]s?|°)?"
+    r")"
+    r"|"
+    r"(?P<half>demi[- ]tour)(?:\s+(?:[àa]|au|vers\s+la|vers)\s+(?P<dir4>droite|gauche))?"
+    r")\b",
     re.I,
 )
 _RE_NOTE_SEARCH = re.compile(
@@ -296,6 +322,10 @@ class Assistant:
         if follow_reply is not None:
             return self._publish(text, follow_reply, source)
 
+        turn_reply = self._try_camera_turn(text)
+        if turn_reply is not None:
+            return self._publish(text, turn_reply, source)
+
         # Regarde-moi : recherche visuelle + centrage caméra (thread séparé pour
         # ne pas bloquer la boucle asyncio pendant les mouvements PTZ).
         if _RE_LOOK_AT_ME.search(text):
@@ -337,7 +367,18 @@ class Assistant:
         )
         if any(k in low for k in keywords):
             return True
-        for rx in (_RE_MENU_OPEN, _RE_MENU_CLOSE, _RE_FOLLOW_ON, _RE_FOLLOW_OFF, _RE_LOOK_AT_ME, _RE_YES, _RE_NO, _RE_VOIR):
+        for rx in (
+            _RE_MENU_OPEN,
+            _RE_MENU_CLOSE,
+            _RE_FOLLOW_ON,
+            _RE_FOLLOW_OFF,
+            _RE_CAMERA_TURN_MAX,
+            _RE_CAMERA_TURN_ANGLE,
+            _RE_LOOK_AT_ME,
+            _RE_YES,
+            _RE_NO,
+            _RE_VOIR,
+        ):
             if rx.search(text):
                 return True
         return False
@@ -373,6 +414,134 @@ class Assistant:
             source="local",
             action="camera_follow_started" if enabled else "camera_follow_stopped",
             data={"mode": "follow" if enabled else "off"},
+        )
+
+    def _try_camera_turn(self, text: str) -> AssistantReply | None:
+        max_match = _RE_CAMERA_TURN_MAX.search(text)
+        angle_match = None if max_match is not None else _RE_CAMERA_TURN_ANGLE.search(text)
+        if max_match is None and angle_match is None:
+            return None
+        if self._camera is None:
+            return AssistantReply(
+                "La caméra motorisée n'est pas disponible pour l'instant.",
+                source="local",
+                action="camera_turn_unavailable",
+            )
+        if getattr(self._camera, "is_emergency", False):
+            return AssistantReply(
+                "L'arrêt d'urgence est actif. Reprends d'abord l'agent pour déplacer la caméra.",
+                source="local",
+                action="camera_turn_blocked",
+            )
+
+        limits = self._camera.limits
+        pan_min = float(limits["pan_min"])
+        pan_max = float(limits["pan_max"])
+        current_pan = float(self._camera.position.pan)
+
+        if max_match is not None:
+            dir_word = (max_match.group(1) or max_match.group(2)).lower()
+            is_max = True
+            if dir_word == "droite":
+                target = pan_min
+                dir_label = "droite"
+            else:
+                target = pan_max
+                dir_label = "gauche"
+            limit_hit = False
+        else:
+            assert angle_match is not None
+            is_max = False
+            if angle_match.group("half"):
+                degrees = 180.0
+                dir_word = (angle_match.group("dir4") or "").lower()
+            else:
+                raw_deg = (
+                    angle_match.group("deg1")
+                    or angle_match.group("deg2")
+                    or angle_match.group("deg3")
+                    or "0"
+                )
+                degrees = float(raw_deg.replace(",", "."))
+                if degrees <= 0:
+                    return AssistantReply(
+                        "Indique un angle positif en degrés.",
+                        source="local",
+                        action="camera_turn_invalid",
+                    )
+                dir_word = (
+                    angle_match.group("dir1")
+                    or angle_match.group("dir2")
+                    or angle_match.group("dir3")
+                    or ""
+                ).lower()
+
+            if dir_word == "droite":
+                sign, dir_label = -1.0, "droite"
+            elif dir_word == "gauche":
+                sign, dir_label = 1.0, "gauche"
+            elif current_pan >= 0.0:
+                sign, dir_label = -1.0, "droite"
+            else:
+                sign, dir_label = 1.0, "gauche"
+
+            requested_target = current_pan + sign * degrees
+            target = max(pan_min, min(pan_max, requested_target))
+            limit_hit = abs(requested_target - target) > 0.5
+
+        if abs(target - current_pan) < 0.5:
+            msg = (
+                f"La caméra est déjà au maximum à {dir_label} ({current_pan:.0f}°)."
+                if is_max
+                else f"La caméra est déjà en butée à {dir_label} ({current_pan:.0f}°)."
+            )
+            return AssistantReply(
+                msg,
+                source="local",
+                action="camera_turn_limit",
+                data={"pan": round(current_pan, 2), "direction": dir_label, "limit_reached": True},
+            )
+
+        if hasattr(self._camera, "move"):
+            from ..vision.camera_manager import Priority
+
+            res = self._camera.move(
+                owner="agent:camera_turn",
+                priority=Priority.EXPLICIT,
+                absolute_pan=target,
+            )
+            if not res.get("ok"):
+                return AssistantReply(
+                    f"Impossible de déplacer la caméra ({res.get('reason', 'refusé')}).",
+                    source="local",
+                    action="camera_turn_blocked",
+                    data=res,
+                )
+            if getattr(self._camera, "mode", "off") == "off" and hasattr(self._camera, "release"):
+                self._camera.release("agent:camera_turn")
+            reached = float((res.get("position") or {}).get("pan", self._camera.position.pan))
+        else:
+            self._camera.move_to(pan=target)
+            reached = float(self._camera.position.pan)
+
+        applied = abs(reached - current_pan)
+        if is_max:
+            text_out = f"Caméra tournée au maximum à {dir_label} ({reached:.0f}°)."
+        elif limit_hit:
+            text_out = f"Caméra pivotée de {applied:.0f}° à {dir_label} (butée atteinte à {reached:.0f}°)."
+        else:
+            text_out = f"Caméra pivotée de {applied:.0f}° à {dir_label} (pan {reached:.0f}°)."
+
+        return AssistantReply(
+            text_out,
+            source="local",
+            action="camera_turned",
+            data={
+                "pan": round(reached, 2),
+                "applied_degrees": round(applied, 2),
+                "direction": dir_label,
+                "limit_reached": bool(is_max or limit_hit),
+            },
         )
 
     async def stream_response(self, text: str, *, source: str = "text"):

@@ -537,3 +537,28 @@ def test_agent_bloque_fuite_resultat_outil(tmp_path):
     res2 = asyncio.run(agent2.run("supprime ça"))
     assert "Résultat outil" not in res2.text
     assert res2.data.get("leaked_tool_result") is True
+
+
+def test_compact_tool_result_reduit_scene_volumineuse():
+    import json
+    from stanley.agent.loop import _compact_tool_result
+
+    big_objects = [
+        {"id": i, "name": f"obj_{i}", "kind": "box", "parent_id": None if i < 5 else 1, "position": [i, 0, 0], "template": "maison"}
+        for i in range(350)
+    ]
+    big_result = {
+        "ok": True,
+        "group": {"id": 1, "name": "MonVillage"},
+        "children": [{"id": i, "name": f"c_{i}"} for i in range(300)],
+        "state": {"scene": "demo", "mode": "lab", "selected_id": 1, "objects": big_objects, "lights": [{"id": 1}]},
+    }
+    raw = _compact_tool_result("create_procedural_model", big_result)
+    assert len(raw) < 1500
+    parsed = json.loads(raw)
+    assert parsed["ok"] is True
+    assert parsed["group"] == {"id": 1, "name": "MonVillage"}
+    assert parsed["state"]["object_count"] == 350
+    assert parsed["state"]["light_count"] == 1
+    assert parsed["children_count"] == 300
+    assert "children" not in parsed

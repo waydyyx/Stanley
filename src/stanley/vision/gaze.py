@@ -24,6 +24,7 @@ logger = logging.getLogger("stanley.vision.gaze")
 
 FOV_H_DEG = 66.8
 FOV_V_DEG = 50.5
+_GAZE_OWNER = "agent:look_at_user"
 
 
 class GazeController:
@@ -34,10 +35,10 @@ class GazeController:
         *,
         face_detector: Any | None = None,
         detector_factory: Callable[[], Any] | None = None,
-        max_steps: int = 3,
-        deadzone: float = 0.10,
-        settle_s: float = 0.6,
-        scan_steps: int = 5,
+        max_steps: int = 5,
+        deadzone: float = 0.08,
+        settle_s: float = 0.7,
+        scan_steps: int = 7,
         identity_service: Any | None = None,
         sleep: Callable[[float], None] = time.sleep,
         logger_: logging.Logger | None = None,
@@ -120,32 +121,36 @@ class GazeController:
             self._camera.move_to(pan=pan, tilt=tilt)
         return {"ok": True}
 
-    def _search_faces(self, detector: Any, identity: str | None = None) -> np.ndarray | None:
-        """Recherche bornée : centre, puis quelques directions autour du centre."""
+    def _search_faces(self, detector: Any, identity: str | None = None) -> tuple[np.ndarray, Any] | None:
+        """Recherche bornée sur toute l'amplitude caméra, sous un bail unique."""
         limits = self._camera.limits
         pan_min, pan_max = float(limits.get("pan_min", -90.0)), float(limits.get("pan_max", 90.0))
         tilt_min, tilt_max = float(limits.get("tilt_min", -30.0)), float(limits.get("tilt_max", 30.0))
         home_pan = max(pan_min, min(pan_max, 0.0))
         home_tilt = max(tilt_min, min(tilt_max, 0.0))
-        # Positions absolues déterministes, bornées, sans balayage infini.
+        raw_positions: list[tuple[float, float]] = [
+            (home_pan, home_tilt),
+            (max(pan_min, min(pan_max, home_pan + 35.0)), home_tilt),
+            (max(pan_min, min(pan_max, home_pan - 35.0)), home_tilt),
+            (max(pan_min, min(pan_max, home_pan + 70.0)), home_tilt),
+            (max(pan_min, min(pan_max, home_pan - 70.0)), home_tilt),
+            (home_pan, min(tilt_max, home_tilt + 15.0)),
+            (home_pan, max(tilt_min, home_tilt - 15.0)),
+        ]
         positions: list[tuple[float, float]] = []
-        if self._scan_steps > 0:
-            positions.append((home_pan, home_tilt))
-            candidates = [
-                (home_pan + 35.0 if home_pan + 35.0 <= pan_max else home_pan - 35.0, home_tilt),
-                (home_pan - 35.0 if home_pan - 35.0 >= pan_min else home_pan + 35.0, home_tilt),
-                (home_pan, min(tilt_max, home_tilt + 15.0)),
-                (home_pan, max(tilt_min, home_tilt - 15.0)),
-            ]
-            positions.extend(candidates[: max(0, self._scan_steps - 1)])
-        for idx, (pan, tilt) in enumerate(positions):
+        for pos in raw_positions:
+            if pos not in positions:
+                positions.append(pos)
+        positions = positions[: max(0, self._scan_steps)]
+        scan_wait = max(self._settle_s, 1.0) if self._settle_s > 0 else 0.0
+        for pan, tilt in positions:
             if isinstance(self._camera, CameraManager) and self._camera.is_emergency:
                 return None
-            res = self._move_abs(f"agent:gaze_scan:{idx}", Priority.CONVERSATION, pan, tilt)
+            res = self._move_abs(_GAZE_OWNER, Priority.CONVERSATION, pan, tilt)
             if not res.get("ok"):
                 return None
-            if self._settle_s:
-                self._sleep(self._settle_s)
+            if scan_wait:
+                self._sleep(scan_wait)
             try:
                 frame = self._frame_provider()
                 if frame is None:
@@ -154,106 +159,109 @@ class GazeController:
             except Exception:
                 face = None
             if face is not None:
-                return frame
+                return frame, face
         return None
 
     def look_at_user(self, identity: str | None = None) -> dict[str, Any]:
         detector = self._get_detector()
         if detector is None:
             return {"ok": False, "found": False, "reason": "detecteur_visage_indisponible"}
-        steps = 0
-        last_face = None
-        last_reason = "visage_non_detecte"
-        searched = False
-        while steps < self._max_steps:
+        try:
+            steps = 0
+            last_face = None
+            last_reason = "visage_non_detecte"
+            searched = False
+            pending_scan_face = None
+            while steps < self._max_steps:
+                if pending_scan_face is not None:
+                    face = pending_scan_face
+                    pending_scan_face = None
+                else:
+                    try:
+                        frame = self._frame_provider()
+                    except Exception as exc:  # noqa: BLE001
+                        return {"ok": False, "found": False, "reason": f"frame_indisponible:{exc}"}
+                    if frame is None:
+                        return {"ok": False, "found": False, "reason": "camera_indisponible"}
+                    try:
+                        face = self._detect_target(detector, frame, identity)
+                    except Exception as exc:  # noqa: BLE001
+                        return {"ok": False, "found": False, "reason": f"detection_impossible:{exc}"}
+                if face is None and not searched:
+                    searched = True
+                    found_scan = self._search_faces(detector, identity)
+                    if found_scan is None:
+                        last_reason = "visage_non_detecte_apres_recherche"
+                        break
+                    _scan_frame, face = found_scan
+                    if face is None:
+                        last_reason = "visage_perdu_apres_recherche"
+                        break
+                if face is None:
+                    last_reason = "visage_non_detecte"
+                    break
+                last_face = face
+                dx = float(face.cx) - 0.5
+                dy = float(face.cy) - 0.5
+                if abs(dx) <= self._deadzone and abs(dy) <= self._deadzone:
+                    return {
+                        "ok": True,
+                        "found": True,
+                        "centered": True,
+                        "steps": steps,
+                        "face": {"cx": round(float(face.cx), 3), "cy": round(float(face.cy), 3)},
+                        "position": self._position(),
+                    }
+                pan_delta = max(-22.0, min(22.0, -dx * FOV_H_DEG * 0.85))
+                tilt_delta = max(-14.0, min(14.0, -dy * FOV_V_DEG * 0.85))
+                steps += 1
+                if isinstance(self._camera, CameraManager):
+                    result = self._camera.move(
+                        owner=_GAZE_OWNER,
+                        priority=Priority.CONVERSATION,
+                        pan=pan_delta,
+                        tilt=tilt_delta,
+                    )
+                    if not result.get("ok"):
+                        return {
+                            "ok": False,
+                            "found": True,
+                            "centered": False,
+                            "steps": steps,
+                            "reason": str(result.get("reason", "mouvement_refuse")),
+                            "position": result.get("position"),
+                        }
+                else:
+                    self._camera.move_pan(pan_delta)
+                    self._camera.move_tilt(tilt_delta)
+                if self._settle_s:
+                    self._sleep(self._settle_s)
+                last_reason = "non_centre"
+            if last_face is None:
+                return {"ok": False, "found": False, "centered": False, "steps": steps, "reason": last_reason}
+            # Dernière vérification après le mouvement final.
             try:
                 frame = self._frame_provider()
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "found": False, "reason": f"frame_indisponible:{exc}"}
-            if frame is None:
-                return {"ok": False, "found": False, "reason": "camera_indisponible"}
-            try:
-                face = self._detect_target(detector, frame, identity)
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "found": False, "reason": f"detection_impossible:{exc}"}
-            if face is None and not searched:
-                # Visage absent : recherche limitée en balayant quelques zones,
-                # puis reprise du cadrage progressif si un visage est retrouvé.
-                searched = True
-                _scan_frame = self._search_faces(detector, identity)
-                if _scan_frame is None:
-                    last_reason = "visage_non_detecte_apres_recherche"
-                    break
-                try:
-                    frame = self._frame_provider()
-                    face = self._detect_target(detector, frame, identity) if frame is not None else None
-                except Exception:
-                    face = None
-                if face is None:
-                    last_reason = "visage_perdu_apres_recherche"
-                    break
-            if face is None:
-                last_reason = "visage_non_detecte"
-                break
-            last_face = face
-            dx = float(face.cx) - 0.5
-            dy = float(face.cy) - 0.5
-            if abs(dx) <= self._deadzone and abs(dy) <= self._deadzone:
-                return {
-                    "ok": True,
-                    "found": True,
-                    "centered": True,
-                    "steps": steps,
-                    "face": {"cx": round(float(face.cx), 3), "cy": round(float(face.cy), 3)},
-                    "position": self._position(),
-                }
-            pan_delta = max(-12.0, min(12.0, -dx * FOV_H_DEG * 0.8))
-            tilt_delta = max(-8.0, min(8.0, -dy * FOV_V_DEG * 0.8))
-            steps += 1
+                face = self._detect_target(detector, frame, identity) if frame is not None else None
+            except Exception:
+                face = None
+            centered = bool(
+                face is not None
+                and abs(float(face.cx) - 0.5) <= self._deadzone
+                and abs(float(face.cy) - 0.5) <= self._deadzone
+            )
+            return {
+                "ok": True,
+                "found": True,
+                "centered": centered,
+                "steps": steps,
+                "reason": "ok" if centered else "centre_non_confirme",
+                "face": None if face is None else {"cx": round(float(face.cx), 3), "cy": round(float(face.cy), 3)},
+                "position": self._position(),
+            }
+        finally:
             if isinstance(self._camera, CameraManager):
-                result = self._camera.move(
-                    owner="agent:look_at_user",
-                    priority=Priority.CONVERSATION,
-                    pan=pan_delta,
-                    tilt=tilt_delta,
-                )
-                if not result.get("ok"):
-                    return {
-                        "ok": False,
-                        "found": True,
-                        "centered": False,
-                        "steps": steps,
-                        "reason": str(result.get("reason", "mouvement_refuse")),
-                        "position": result.get("position"),
-                    }
-            else:
-                self._camera.move_pan(pan_delta)
-                self._camera.move_tilt(tilt_delta)
-            if self._settle_s:
-                self._sleep(self._settle_s)
-            last_reason = "non_centre"
-        if last_face is None:
-            return {"ok": False, "found": False, "centered": False, "steps": steps, "reason": last_reason}
-        # Dernière vérification après le mouvement final.
-        try:
-            frame = self._frame_provider()
-            face = self._detect_target(detector, frame, identity) if frame is not None else None
-        except Exception:
-            face = None
-        centered = bool(
-            face is not None
-            and abs(float(face.cx) - 0.5) <= self._deadzone
-            and abs(float(face.cy) - 0.5) <= self._deadzone
-        )
-        return {
-            "ok": True,
-            "found": True,
-            "centered": centered,
-            "steps": steps,
-            "reason": "ok" if centered else "centre_non_confirme",
-            "face": None if face is None else {"cx": round(float(face.cx), 3), "cy": round(float(face.cy), 3)},
-            "position": self._position(),
-        }
+                self._camera.release(_GAZE_OWNER, Priority.CONVERSATION)
 
     def _position(self) -> dict:
         try:

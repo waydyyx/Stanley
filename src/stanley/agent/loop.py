@@ -37,6 +37,40 @@ class AgentResult:
 _RE_LEAKED_TOOL_RESULT = re.compile(r"\[R[ée]sultat\s+outil\b", re.I)
 
 
+def _compact_tool_result(tool: str, result: Any, max_chars: int = 3500) -> str:
+    """Résume les résultats volumineux (ex. scène 3D de 350+ objets) pour éviter les 413/429."""
+    payload = result
+    if isinstance(result, dict):
+        compact = dict(result)
+        st = compact.get("state")
+        if isinstance(st, dict):
+            compact["state"] = {
+                "scene": st.get("scene"),
+                "mode": st.get("mode"),
+                "selected_id": st.get("selected_id"),
+                "object_count": len(st.get("objects") or []),
+                "light_count": len(st.get("lights") or []),
+            }
+        children = compact.get("children")
+        if isinstance(children, list) and len(children) > 5:
+            compact.pop("children", None)
+            compact["children_count"] = len(children)
+        objects = compact.get("objects")
+        if isinstance(objects, list) and len(objects) > 25:
+            roots = [o for o in objects if isinstance(o, dict) and o.get("parent_id") is None]
+            pool = roots if roots else [o for o in objects if isinstance(o, dict)]
+            compact["objects"] = [
+                {k: o[k] for k in ("id", "name", "kind", "position", "template") if k in o}
+                for o in pool[:25]
+            ]
+            compact["total_objects"] = len(objects)
+        payload = compact
+    text = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(text) > max_chars:
+        return text[:max_chars] + "... (tronqué)"
+    return text
+
+
 def _strip_fences(text: str) -> str:
     raw = (text or "").strip()
     m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw, flags=re.S | re.I)
@@ -168,8 +202,10 @@ class StanleyAgent:
             "- Pour voir de plus près, centre l'objet et utilise zoom_in si disponible, sans prétendre "
             "toujours que le zoom a fonctionné.\n"
             "- Ne prétends jamais avoir bougé, zoomé ou mémorisé si l'outil a renvoyé une erreur.\n"
+            "- Ne dis jamais que l'utilisateur est bien centré si look_at_user renvoie ok=False ou centered=False.\n"
             "- Ne recopie jamais un message [Résultat outil ...] dans ta réponse.\n"
             "- Pour éclairer la scène 3D (lumière, lampe, éclairage, soleil éclairant), utilise add_light/update_light, pas une simple sphère.\n"
+            "- Pour créer un modèle 3D détaillé (objet, décor, paysage, bâtiment, créature), utilise TOUJOURS generate_3d_model (ComfyUI TRELLIS.2) avec un prompt anglais descriptif ; n'utilise create_procedural_model que pour un croquis rapide ou si generate_3d_model échoue.\n"
             "- Pour une remarque spontanée, évite le bavardage inutile et les répétitions.\n"
         )
         if mode == "chat":
@@ -318,7 +354,7 @@ class StanleyAgent:
                     "role": "user",
                     "content": (
                         f"[Résultat outil {tool}] "
-                        f"{json.dumps(result, ensure_ascii=False, default=str)}\n"
+                        f"{_compact_tool_result(tool, result)}\n"
                         "Continue : appelle un autre outil si nécessaire, sinon réponds naturellement "
                         "à l'utilisateur."
                     ),

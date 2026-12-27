@@ -2825,10 +2825,7 @@ kbd { border-radius: 3px; background: rgba(17, 25, 31, 0.8); color: var(--ink); 
 @keyframes orb-spin-c { from { transform: rotate(58deg) rotateZ(0deg); } to { transform: rotate(58deg) rotateZ(-360deg); } }
 @keyframes orb-particle { 50% { transform: translate(-42px, 96px); } }
 .stage.voice-speaking .stage-orb::before { box-shadow: 0 0 82px rgba(76, 202, 232, 0.33), inset 0 0 40px rgba(184, 242, 255, 0.27); }
-.stage.voice-speaking .orb-core { animation-duration: 0.72s; }
-.stage.voice-speaking .orb-ring-a { animation-duration: 5s; }
-.stage.voice-listening .orb-ring-b { animation-duration: 10s; }
-.stage.voice-listening .orb-core { animation-duration: 1.8s; }
+.stage.voice-listening .stage-orb::before { box-shadow: 0 0 72px rgba(106, 219, 244, 0.28), inset 0 0 34px rgba(184, 242, 255, 0.22); }
 .stage.page-open .stage-orb { opacity: 0; animation-play-state: paused; }
 .stage.page-open .stage-orb::before,
 .stage.page-open .stage-orb::after,

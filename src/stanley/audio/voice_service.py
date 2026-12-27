@@ -161,10 +161,18 @@ class VoiceService:
                 audio.sample_rate,
                 self.wake.method if self.wake else "off",
             )
+            if hasattr(self.stt, "load") and not getattr(self.stt, "loaded", False):
+                threading.Thread(target=self._preload_stt, name="stanley-stt-preload", daemon=True).start()
         except Exception as exc:  # noqa: BLE001
             self.mic_error = str(exc)
             self.log.error("Micro indisponible : %s", exc)
             self._set_state("error", error=str(exc))
+
+    def _preload_stt(self) -> None:
+        try:
+            self.stt.load()
+        except Exception as exc:  # noqa: BLE001
+            self.log.debug("Préchargement Whisper différé : %s", exc)
 
     def _close_stream(self) -> None:
         if self._stream is not None:

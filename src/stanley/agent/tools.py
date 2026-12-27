@@ -371,7 +371,10 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
         target = max(lo, min(hi, requested_target))
         limit_hit = abs(requested_target - target) > 0.05
         remaining = target - start
-        result: dict[str, Any] = {"ok": False, "reason": "mouvement_non_execute", "position": dict(before)}
+        if abs(remaining) <= 1e-6 and limit_hit:
+            result: dict[str, Any] = {"ok": True, "reason": "deja_en_butee", "position": dict(before)}
+        else:
+            result = {"ok": False, "reason": "mouvement_non_execute", "position": dict(before)}
         steps = 0
         previous = start
         while abs(remaining) > 1e-6 and steps < 200:
@@ -958,10 +961,21 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
             rotation: Any = None,
             scale: Any = None,
             color: str | None = None,
-            use_adapter: bool = False,
+            use_adapter: bool = True,
         ) -> dict:
             if ctx.generator is None:
                 raise ToolError("generateur_3d_indisponible")
+            if ctx.generator.adapter.available() and ctx.event_cb is not None:
+                try:
+                    ctx.event_cb(
+                        {
+                            "type": "assistant_progress",
+                            "phase": "generating_3d",
+                            "delta": "Génération 3D ComfyUI + TRELLIS.2 en cours (~1 min)...",
+                        }
+                    )
+                except Exception:
+                    pass
             return _scene_call(
                 ctx.generator.generate_text, prompt, name=name, position=position,
                 rotation=rotation, scale=scale, color=color, use_adapter=use_adapter,
@@ -1160,8 +1174,8 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
             ("get_object_properties", "Donne les propriétés complètes d'un objet 3D (par nom ou id, sinon sélection).", "name?: str, id?: int", get_object_properties),
             ("select_object", "Sélectionne un objet 3D par nom/id (ou clear=true pour désélectionner).", "name?: str, id?: int, clear?: bool", select_object),
             ("create_primitive", "Crée une primitive 3D (box, sphere, cylinder, cone, plane, torus) dans la scène partagée.", "kind: str = box, name?, color?, position?: [x,y,z], rotation?: [rx,ry,rz] degrés, scale?: [sx,sy,sz], size?: [lx,ly,lz], material?: dict, parent?: str, note?: str", create_primitive),
-            ("create_procedural_model", "Assemble un modèle détaillé (robot, maison, village de six maisons, foret, montagne alpine enneigée, falaise, riviere, feu_de_camp, piscine, chaise, table ou arbre). Privilégie toujours le template adapté.", "template: str, name?, position?, rotation?, scale?, color?, scale_factor?: number", create_procedural_model),
-            ("generate_3d_model", "Crée un modèle 3D depuis une description. Templates rapides (village, foret, montagne, falaise, riviere, feu_de_camp, maison, arbre, robot) ou génération 3D libre via ComfyUI + TRELLIS.2 si actif (pour un objet libre hors template, passe prompt en anglais descriptif, ex. 'medieval stone castle with towers').", "prompt: str, name?, position?, rotation?, scale?, color?, use_adapter?: bool", create_3d_object_from_prompt),
+            ("create_procedural_model", "Croquis rapide en primitives géométriques simples (low-poly). N'utilise cet outil QUE si l'utilisateur demande explicitement une forme rapide/simple ou si generate_3d_model échoue. template exact : village, foret, montagne, falaise, riviere, feu_de_camp, maison, bonhomme, piscine, chaise, table, arbre ou robot.", "template: str, name?, position?, rotation?, scale?, color?, scale_factor?: number", create_procedural_model),
+            ("generate_3d_model", "OUTIL PRINCIPAL pour créer tout modèle 3D détaillé et réaliste via ComfyUI + TRELLIS.2 (montagne, cascade, village, château, maison, arbre, dragon, personnage, objet libre). Passe un prompt en anglais riche et descriptif (ex. 'snowy alpine mountain with waterfall and pine trees').", "prompt: str, name?, position?, rotation?, scale?, color?, use_adapter?: bool", create_3d_object_from_prompt),
             ("generate_3d_from_image", "Reconstruction estimée en relief 2.5D (image base64) : uniquement les pixels visibles, pas de faces cachées.", "image_base64: str, prompt?: str, name?, position?, cols?: int, rows?: int", generate_3d_from_image),
             ("import_3d_model", "Déclare un modèle GLB/GLTF/OBJ importé dans la scène (URL servie localement).", "name: str, model_url: str, position?, rotation?, scale?, color?", import_3d_model),
             ("delete_object", "Supprime un objet 3D (et ses enfants pour un groupe) ; sans nom/id cible la sélection.", "name?: str, id?: int", delete_object),

@@ -156,3 +156,46 @@ def test_balayage_respecte_les_limites():
     follow._last_sweep_at = float("-inf")
     assert follow.update(None, now=3.0) is False
     assert cam.position.pan == -88.0
+
+
+def test_gaze_scan_complet_sans_conflit_bail_et_centre_depuis_bord():
+    import numpy as np
+
+    from stanley.vision.camera_manager import CameraManager
+    from stanley.vision.gaze import GazeController
+
+    mgr = CameraManager()
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    visited_pans: list[float] = []
+
+    class FakeDet:
+        def __init__(self) -> None:
+            self.target_pan = -70.0
+
+        def detect_largest(self, _frame, _ts):
+            pan = mgr.position.pan
+            visited_pans.append(round(pan, 1))
+            if abs(pan - self.target_pan) <= 25.0:
+                # À pan=-70° exactement, le visage est proche du bord (cx=0.88).
+                # Plus pan se rapproche de -90° (en tournant à droite), plus cx se centre.
+                cx = max(0.5, 0.88 + (pan - self.target_pan) / 55.0)
+                return _face(cx, 0.5)
+            return None
+
+    gaze = GazeController(
+        mgr,
+        lambda: frame,
+        face_detector=FakeDet(),
+        settle_s=0.0,
+        max_steps=5,
+        deadzone=0.08,
+        scan_steps=7,
+    )
+    result = gaze.look_at_user()
+    assert result["ok"] is True
+    assert result["found"] is True
+    assert result["centered"] is True
+    # Le balayage a bien atteint pan=-70° sans conflit_proprietaire
+    assert -70.0 in visited_pans
+    # Le bail est proprement libéré à la fin
+    assert mgr.state()["owner"] is None
