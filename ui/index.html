@@ -7,6 +7,34 @@
   </head>
   <body>
     <canvas id="bg"></canvas>
+    <button class="welcome-screen" id="welcome-screen" type="button" aria-label="Entrer dans Stanley">
+      <span class="welcome-head" aria-hidden="true">
+        <span class="welcome-brand"><span class="welcome-brand-mark">◈</span> STANLEY</span>
+        <span class="welcome-head-detail">ASSISTANT SPATIAL · LOCAL-FIRST</span>
+        <span class="welcome-sequence">01 / 03</span>
+      </span>
+      <span class="welcome-main" aria-hidden="true">
+        <span class="welcome-orbit">
+          <span class="welcome-orbit-ring welcome-orbit-ring-a"></span>
+          <span class="welcome-orbit-ring welcome-orbit-ring-b"></span>
+          <span class="welcome-orbit-core"></span>
+          <span class="welcome-orbit-point"></span>
+        </span>
+        <span class="welcome-eyebrow">UNE MAIN · UNE VOIX · UN ESPACE</span>
+        <span class="welcome-title">STANLEY</span>
+        <span class="welcome-entry">
+          <span class="welcome-entry-label">ENTRER DANS STANLEY</span>
+          <span class="welcome-entry-rule"></span>
+          <svg viewBox="0 0 42 12" fill="none"><path d="M1 6h39m-6-5 6 5-6 5" stroke="currentColor" stroke-width="1.3" /></svg>
+          <span class="welcome-entry-hint">CLIQUE N’IMPORTE OÙ</span>
+        </span>
+      </span>
+      <span class="welcome-foot" aria-hidden="true">
+        <span>VOIX / GESTES / ESPACE 3D</span>
+        <span class="welcome-foot-center">ENTRÉE OU ESPACE</span>
+        <span>UN ESPACE LOCAL</span>
+      </span>
+    </button>
     <div id="app">
       <header class="topbar">
         <div class="brand">
@@ -202,6 +230,14 @@
                     <button class="mode-btn" data-mode="ar_cam">AR CAM</button>
                     <button class="mode-btn" data-mode="ar_screen">AR SCREEN</button>
                   </div>
+                <div class="transform-group" role="toolbar" aria-label="Outils de transformation">
+                  <span class="toolbar-label">Outil</span>
+                  <button type="button" class="transform-btn active" data-transform-mode="translate" aria-pressed="true" title="Déplacer l'objet">Déplacer</button>
+                  <button type="button" class="transform-btn" data-transform-mode="rotate" aria-pressed="false" title="Tourner l'objet">Tourner</button>
+                  <button type="button" class="transform-btn" data-transform-mode="scale" aria-pressed="false" title="Redimensionner l'objet">Échelle</button>
+                  <button type="button" class="transform-btn transform-view-btn" id="btn-scene-frame" title="Cadrer la sélection">Cadrer</button>
+                  <button type="button" class="transform-btn transform-view-btn" id="btn-scene-view-reset" title="Réinitialiser la vue">Vue initiale</button>
+                </div>
                   <button type="button" class="ghost small scene-drawer-toggle" id="btn-scene-left-toggle" aria-controls="scene-left-panel" aria-expanded="false">☰ Hiérarchie</button>
                   <button type="button" class="ghost small scene-drawer-toggle" id="btn-scene-right-toggle" aria-controls="scene-right-panel" aria-expanded="false">Propriétés ☰</button>
                   <div class="scene-toolbar-secondary" id="scene-toolbar-secondary">
@@ -281,6 +317,8 @@
                       <div id="scene-properties" class="scene-properties">
                         <div class="prop-empty">Aucun objet sélectionné.</div>
                       </div>
+                      <div class="block-head" style="margin-top:10px;"><span>Lumières</span></div>
+                      <div id="scene-lights" class="scene-lights"></div>
                     </div>
                   </aside>
                   <div id="scene-drawer-backdrop" class="scene-drawer-backdrop" hidden></div>

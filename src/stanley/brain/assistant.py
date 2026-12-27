@@ -51,6 +51,18 @@ _RE_LOOK_AT_ME = re.compile(
     r"garde\s+un\s+oeil\s+sur\s+moi|ne\s+me\s+perds\s+pas\s+de\s+vue)\b",
     re.I,
 )
+_RE_FOLLOW_ON = re.compile(
+    r"\b(?:active|d[ée]marre|lance)\b.*\b(?:suivi|follow)\b|"
+    r"\b(?:mets|passe)\s+(?:stanley\s+)?(?:en\s+)?mode\s+suivi\b|"
+    r"\b(?:suis[- ]moi|garde[- ]moi\s+(?:dans|à)\s+le\s+cadre|ne\s+me\s+perds\s+pas\s+de\s+vue)\b",
+    re.I,
+)
+_RE_FOLLOW_OFF = re.compile(
+    r"\b(?:arr[êe]te|stoppe|d[ée]sactive|coupe)\b.*\b(?:suivi|follow)\b|"
+    r"\b(?:stop|fin)\s+(?:du\s+)?(?:suivi|follow)\b|"
+    r"\b(?:ne\s+me\s+suis\s+plus|arr[êe]te\s+de\s+me\s+suivre)\b",
+    re.I,
+)
 _RE_NOTE_SEARCH = re.compile(
     r"\b(?:retrouve|recherche|cherche|trouve|qu['’]est[- ]ce\s+que\s+j['’]ai\s+not[ée])\s+"
     r"(?:ma\s+|mes\s+|la\s+|une\s+)?notes?\s*(?:sur|à\s+propos\s+de|a\s+propos\s+de|concernant|avec)?\s*(.*)$",
@@ -93,6 +105,26 @@ _RE_SCENE_DELETE_NAMED = re.compile(
     r"^\s*(?:supprime|efface|enl[èe]ve|retire)\s+(?:l['’]objet\s+)?(.+?)\s*$",
     re.I,
 )
+_CONVERSATIONAL_TARGET_WORDS = {
+    "moi", "ca", "ça", "cela", "ce", "cet", "cette", "ces", "celui", "celle", "ceux",
+    "pas", "paas", "alors", "donc", "stp", "svp", "merci", "parce", "mais",
+    "plutot", "plutôt", "qui", "que", "cest", "l'ai", "j'ai",
+}
+
+
+def _is_literal_scene_target(target: str) -> bool:
+    """True uniquement pour un nom court littéral (« le cône », « maison »)."""
+    if not target or any(ch in target for ch in (",", ";", ":", "\n")):
+        return False
+    low = target.lower()
+    if "c'est" in low or "c’est" in low or "c'esst" in low:
+        return False
+    words = re.findall(r"[a-zà-ÿ0-9'_’-]+", low)
+    if not words or len(words) > 4:
+        return False
+    return not any(w in _CONVERSATIONAL_TARGET_WORDS for w in words)
+
+
 # "Supprime/efface/vide tout" (sans le mot scène) = vider toute la scène.
 _RE_SCENE_CLEAR_ALL = re.compile(
     r"^\s*(?:vide|efface|supprime|enl[èe]ve|retire)\s+tout\s*$",
@@ -144,6 +176,7 @@ class Assistant:
         logger: logging.Logger | None = None,
         llm_chat: Callable[..., Awaitable[LLMReply]] | None = None,
         vision_active=None,  # stanley.vision.vlm.VisionActive
+        camera=None,  # stanley.vision.camera_ptz.CameraController
         agent=None,  # stanley.agent.loop.StanleyAgent
         activity_hook: Callable[[], None] | None = None,
         gaze=None,  # stanley.vision.gaze.GazeController
@@ -172,6 +205,7 @@ class Assistant:
         self._pending_note_id: int | None = None
         self._pending_service: tuple[str, dict[str, Any]] | None = None
         self._vision_active = vision_active
+        self._camera = camera
         self.agent = agent
         self._activity_hook = activity_hook
         self._gaze = gaze
@@ -258,6 +292,10 @@ class Assistant:
             if details_reply is not None:
                 return self._publish(text, details_reply, source)
 
+        follow_reply = self._try_camera_follow(text)
+        if follow_reply is not None:
+            return self._publish(text, follow_reply, source)
+
         # Regarde-moi : recherche visuelle + centrage caméra (thread séparé pour
         # ne pas bloquer la boucle asyncio pendant les mouvements PTZ).
         if _RE_LOOK_AT_ME.search(text):
@@ -295,14 +333,47 @@ class Assistant:
             "briefing", "météo", "meteo", "quel temps", "mail", "brouillon", "recherche",
             "cherche", "fichier", "volume", "son", "ouvre", "lance", "blender", "détails",
             "details", "annule", "sauvegarde", "charge", "supprime", "efface", "scène", "scene",
-            "regarde", "menu", "heure", "date", "vois",
+            "regarde", "menu", "heure", "date", "vois", "suivi", "follow",
         )
         if any(k in low for k in keywords):
             return True
-        for rx in (_RE_MENU_OPEN, _RE_MENU_CLOSE, _RE_LOOK_AT_ME, _RE_YES, _RE_NO, _RE_VOIR):
+        for rx in (_RE_MENU_OPEN, _RE_MENU_CLOSE, _RE_FOLLOW_ON, _RE_FOLLOW_OFF, _RE_LOOK_AT_ME, _RE_YES, _RE_NO, _RE_VOIR):
             if rx.search(text):
                 return True
         return False
+
+    def _try_camera_follow(self, text: str) -> AssistantReply | None:
+        if not (_RE_FOLLOW_ON.search(text) or _RE_FOLLOW_OFF.search(text)):
+            return None
+        if self._vision_active is None:
+            return AssistantReply(
+                "Le suivi caméra n'est pas disponible pour l'instant.",
+                source="local",
+                action="camera_follow_unavailable",
+            )
+
+        enabled = bool(_RE_FOLLOW_ON.search(text)) and not bool(_RE_FOLLOW_OFF.search(text))
+        if enabled and self._camera is not None and self._camera.is_emergency:
+            return AssistantReply(
+                "L'arrêt d'urgence est actif. Reprends d'abord l'agent pour activer le suivi.",
+                source="local",
+                action="camera_follow_blocked",
+            )
+        try:
+            self._vision_active.set_mode("follow" if enabled else "off")
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("Mode suivi caméra impossible : %s", exc)
+            return AssistantReply(
+                "Je n'ai pas réussi à changer le mode de suivi caméra.",
+                source="local",
+                action="camera_follow_error",
+            )
+        return AssistantReply(
+            "C'est activé. Je te garde dans le cadre." if enabled else "Suivi caméra désactivé.",
+            source="local",
+            action="camera_follow_started" if enabled else "camera_follow_stopped",
+            data={"mode": "follow" if enabled else "off"},
+        )
 
     async def stream_response(self, text: str, *, source: str = "text"):
         """Réponse progressive : intentions locales immédiates, sinon flux LLM."""
@@ -574,7 +645,7 @@ class Assistant:
             m_named_delete = _RE_SCENE_DELETE_NAMED.search(text)
             if m_named_delete:
                 target = m_named_delete.group(1).strip(" ?!.,;\"'«»")
-                if target and not target.startswith("la scène"):
+                if target and not target.startswith("la scène") and _is_literal_scene_target(target):
                     try:
                         self._scene.delete_object(name=target)
                         return AssistantReply(
@@ -584,7 +655,11 @@ class Assistant:
                             data={"target": target},
                         )
                     except Exception as exc:  # noqa: BLE001
-                        return _scene_error(exc, target)
+                        msg = str(exc)
+                        if self.agent is not None and (msg.startswith("objet_introuvable") or msg == "scene_vide"):
+                            pass
+                        else:
+                            return _scene_error(exc, target)
 
             m_scale_up = _RE_SCENE_SCALE_UP.search(text)
             m_scale_down = _RE_SCENE_SCALE_DOWN.search(text)

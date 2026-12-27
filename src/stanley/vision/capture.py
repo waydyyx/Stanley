@@ -17,33 +17,39 @@ for _name in ("CAP_DSHOW", "CAP_MSMF", "CAP_ANY"):
     if _val is not None:
         _BACKENDS.append((int(_val), _name.replace("CAP_", "")))
 
+_CAMERA_INDEX_SCAN = range(4)
+
 
 class CameraCapture:
     def __init__(self, settings: VisionSettings) -> None:
         self.settings = settings
         self._cap: cv2.VideoCapture | None = None
         self.backend_name: str = "-"
+        self.active_index: int | None = None
         self.actual_width: int = 0
         self.actual_height: int = 0
 
     def open(self) -> bool:
-        idx = self.settings.camera_index
-        for backend, name in _BACKENDS:
-            cap = cv2.VideoCapture(idx, backend)
-            if not cap.isOpened():
+        preferred = self.settings.camera_index
+        indices = [preferred, *(index for index in _CAMERA_INDEX_SCAN if index != preferred)]
+        for idx in indices:
+            for backend, name in _BACKENDS:
+                cap = cv2.VideoCapture(idx, backend)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.settings.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.settings.height)
+                cap.set(cv2.CAP_PROP_FPS, self.settings.target_fps)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size > 0:
+                    self._cap = cap
+                    self.backend_name = name
+                    self.active_index = idx
+                    self.actual_height, self.actual_width = frame.shape[:2]
+                    return True
                 cap.release()
-                continue
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.settings.width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.settings.height)
-            cap.set(cv2.CAP_PROP_FPS, self.settings.target_fps)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            ok, frame = cap.read()
-            if ok and frame is not None and frame.size > 0:
-                self._cap = cap
-                self.backend_name = name
-                self.actual_height, self.actual_width = frame.shape[:2]
-                return True
-            cap.release()
         return False
 
     @property
@@ -66,6 +72,7 @@ class CameraCapture:
             except Exception:
                 pass
             self._cap = None
+        self.active_index = None
 
     def __enter__(self) -> "CameraCapture":
         self.open()

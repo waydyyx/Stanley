@@ -141,3 +141,74 @@ def test_scene_store_child_primitive_in_group():
     assert store.delete_object(id=group["id"])["ok"]
     remaining = store.state()["objects"]
     assert all(o["id"] != child["id"] for o in remaining)
+
+
+def test_scene_store_cree_un_arbre_avec_plusieurs_details():
+    store = SceneStore()
+    model = store.create_procedural_model("arbre", name="chêne")
+    names = [obj["name"] for obj in model["children"]]
+
+    assert len(names) >= 15
+    assert any("racine" in name for name in names)
+    assert any("branche" in name for name in names)
+    assert any("couronne" in name or "feuillage" in name for name in names)
+
+
+def test_scene_store_lights_crud_and_undo():
+    store = SceneStore()
+    initial = store.list_lights()["lights"]
+    assert len(initial) == 2
+
+    added = store.add_light("point", name="Lampe", color="#ffaa00", intensity=2.5, position=[1, 3, 2])
+    assert added["ok"]
+    lid = added["light"]["id"]
+    assert added["light"]["position"] == [1.0, 3.0, 2.0]
+    assert len(store.state()["lights"]) == 3
+
+    updated = store.update_light(lid, color="#00ffcc", intensity=1.2, position=[0, 5, 0])
+    assert updated["ok"]
+    assert updated["light"]["color"] == "#00ffcc"
+    assert updated["light"]["intensity"] == 1.2
+    assert updated["light"]["position"] == [0.0, 5.0, 0.0]
+
+    assert store.undo()["last_operation"] == "undo"
+    after_undo = next(l for l in store.state()["lights"] if l["id"] == lid)
+    assert after_undo["intensity"] == 2.5
+
+    deleted = store.delete_light(lid)
+    assert deleted["ok"]
+    assert all(l["id"] != lid for l in store.state()["lights"])
+
+    with pytest.raises(Scene3DError):
+        store.add_light("laser")
+
+
+def test_scene_store_animations_and_persistence():
+    store = SceneStore()
+    obj = store.create_primitive("box", name="totem")["object"]
+    assert obj["animation"]["kind"] == "none"
+
+    res = store.set_animation(id=obj["id"], kind="bob", speed=2.0, amplitude=0.5, axis="y")
+    assert res["ok"]
+    anim = res["objects"][0]["animation"]
+    assert anim == {"kind": "bob", "speed": 2.0, "amplitude": 0.5, "axis": "y"}
+
+    doc = store.export_document()
+    store2 = SceneStore()
+    store2.load_document(doc)
+    loaded = store2.state()["objects"][0]
+    assert loaded["animation"] == anim
+
+    # Rétrocompatibilité : un ancien document sans lights garde les lumières par défaut.
+    doc_old = {"objects": doc["objects"]}
+    store3 = SceneStore()
+    store3.load_document(doc_old)
+    assert len(store3.state()["lights"]) == 2
+
+    # update_object accepte aussi animation
+    upd = store.update_object(obj["id"], animation={"kind": "rotate", "axis": "z"})
+    assert upd["object"]["animation"]["kind"] == "rotate"
+    assert upd["object"]["animation"]["axis"] == "z"
+
+    with pytest.raises(Scene3DError):
+        store.set_animation(id=obj["id"], kind="teleport")

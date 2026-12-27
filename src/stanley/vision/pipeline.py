@@ -164,9 +164,11 @@ class VisionPipeline:
             if not cap.open():
                 self._set_status(
                     status="error",
-                    error=f"Caméra inaccessible (index {vs.camera_index}). Vérifie qu'aucune autre application ne l'utilise.",
+                    error=f"Caméra inaccessible (index préféré {vs.camera_index}, essais 0–3). Vérifie qu'aucune autre application ne l'utilise.",
                 )
-                self._logger.error("Caméra inaccessible (index %s)", vs.camera_index)
+                self._logger.error(
+                    "Caméra inaccessible (index préféré %s, essais 0–3)", vs.camera_index
+                )
                 return
             self._set_status(
                 status="running",
@@ -174,8 +176,18 @@ class VisionPipeline:
                 width=cap.actual_width,
                 height=cap.actual_height,
             )
+            if cap.active_index != vs.camera_index:
+                self._logger.warning(
+                    "Index caméra %s indisponible; première image reçue à l'index %s",
+                    vs.camera_index,
+                    cap.active_index,
+                )
             self._logger.info(
-                "Caméra ouverte (%s, %dx%d)", cap.backend_name, cap.actual_width, cap.actual_height
+                "Caméra ouverte (%s, index %s, %dx%d)",
+                cap.backend_name,
+                cap.active_index,
+                cap.actual_width,
+                cap.actual_height,
             )
             landmarker = self._landmarker_factory(vs)
             engine = GestureEngine(gs)

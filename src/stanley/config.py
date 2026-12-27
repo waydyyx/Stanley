@@ -45,7 +45,7 @@ PORCUPINE_DIR = MODELS_DIR / "porcupine"
 
 
 class VisionSettings(BaseModel):
-    camera_index: int = 1
+    camera_index: int = 0
     width: int = 640
     height: int = 480
     target_fps: int = 30

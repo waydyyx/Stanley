@@ -177,10 +177,25 @@ class VoiceService:
 
     # --------------------------------------------------------- capture micro
     def _on_audio(self, indata, frames, time_info, status) -> None:  # noqa: ANN001
-        """Callback PortAudio : très léger, délègue le lourd au fil principal."""
+        """Copie le bloc puis laisse la boucle asyncio traiter audio et wake word."""
         if status:
             self.log.debug("portaudio : %s", status)
         block = indata[:, 0].copy()
+        loop = self._loop
+        if loop is None:
+            # Compatibilité tests / appels simulés avant le démarrage du service.
+            self._process_audio_block(block)
+            return
+        if loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._process_audio_block, block)
+        except RuntimeError:
+            # La boucle vient de s'arrêter pendant la fermeture du flux.
+            return
+
+    def _process_audio_block(self, block: np.ndarray) -> None:
+        """VAD, capture et détection du mot de réveil hors du callback PortAudio."""
         audio = self._settings_provider().audio
 
         with self._lock:

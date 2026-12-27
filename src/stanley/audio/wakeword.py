@@ -44,6 +44,10 @@ _WAKE_WORDS = {
 }
 # Préfixes partiels émis par Vosk pendant que le mot est encore en cours.
 _PARTIAL_WAKE = {"stan", "stanl", "stanle"}
+_VOSK_WAKE_GRAMMAR = [
+    "stanley", "stanly", "stan lee", "standley", "stanley quelle heure",
+    "salut stanley", "hey stanley", "stanley écoute", "stanley ecoute",
+]
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -132,7 +136,7 @@ class WakeWordDetector:
 
                     SetLogLevel(-1)
                     self._vosk_model = Model(str(root))
-                    self._vosk_recognizer = KaldiRecognizer(self._vosk_model, 16000)
+                    self._vosk_recognizer = self._new_vosk_recognizer(KaldiRecognizer)
                     self.method = "vosk"
                     logger.info("Wake word Vosk actif (%s)", root.name)
                     return
@@ -151,6 +155,16 @@ class WakeWordDetector:
         candidates = sorted(directory.glob("*stanley*.ppn")) or sorted(directory.glob("*.ppn"))
         return candidates[0] if candidates else None
 
+    def _new_vosk_recognizer(self, recognizer_type=None):
+        if recognizer_type is None:
+            from vosk import KaldiRecognizer as recognizer_type
+        try:
+            grammar = json.dumps(_VOSK_WAKE_GRAMMAR, ensure_ascii=False)
+            return recognizer_type(self._vosk_model, 16000, grammar)
+        except Exception as exc:  # noqa: BLE001 - les anciens graphes Vosk refusent parfois la grammaire
+            logger.debug("Grammaire wake word Vosk indisponible, reconnaissance standard : %s", exc)
+            return recognizer_type(self._vosk_model, 16000)
+
     @property
     def enabled(self) -> bool:
         return self.method != "off"
@@ -161,9 +175,7 @@ class WakeWordDetector:
         self._last_partial = ""
         if self.method == "vosk":
             try:
-                from vosk import KaldiRecognizer
-
-                self._vosk_recognizer = KaldiRecognizer(self._vosk_model, 16000)
+                self._vosk_recognizer = self._new_vosk_recognizer()
             except Exception:  # noqa: BLE001
                 pass
 

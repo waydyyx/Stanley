@@ -513,3 +513,31 @@ def test_b6_suppression_vocale_vider_confirmer_et_annuler(tmp_path):
     assert scene.get_scene_objects()["objects"] == []
     assert run(assistant.handle_text("annule")).action == "scene_undo"
     assert len(scene.get_scene_objects()["objects"]) == 2
+
+
+def test_suppression_conversationnelle_passe_au_llm(tmp_path):
+    bus = EventBus()
+    store = MemoryStore(tmp_path / "conv.db")
+    scene = SceneStore()
+    scene.create_primitive("cone", name="sapin")
+
+    class SpyAgent:
+        def __init__(self):
+            self.calls = []
+
+        async def run(self, text, **kwargs):
+            self.calls.append(text)
+            from stanley.agent.loop import AgentResult
+
+            return AgentResult(text="J'ai supprimé le sapin.", provider="fake", model="m", steps=1)
+
+    agent = SpyAgent()
+    assistant = Assistant(store, bus, MenuController(bus), logger=logging.getLogger("test"), scene=scene, agent=agent)
+    reply = run(assistant.handle_text("supprime moi ce sapin c'est pas une montagne ça"))
+    assert agent.calls == ["supprime moi ce sapin c'est pas une montagne ça"]
+    assert reply.text == "J'ai supprimé le sapin."
+
+    # Nom court mais introuvable -> passe aussi à l'agent quand l'agent est présent
+    reply2 = run(assistant.handle_text("supprime la montagne"))
+    assert agent.calls[-1] == "supprime la montagne"
+    assert reply2.text == "J'ai supprimé le sapin."

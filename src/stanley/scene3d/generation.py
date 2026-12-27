@@ -19,17 +19,136 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 
+from ..config import DATA_DIR
 from .models import build_extra_details, validate_model_definition
 from .store import COLOR_NAMES, PRIMITIVES, Scene3DError, SceneStore, _norm
+
+
+def _safe_glb_name(hint: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", (hint or "model").strip()).strip("_")[:48] or "model"
+    return f"{slug}_{int(time.time() * 1000)}.glb"
+
+
+def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None = None, seed: int | None = None) -> dict[str, Any]:
+    s = int(seed if seed is not None else (int(time.time() * 1000) & 0x7FFFFFFF))
+    graph: dict[str, Any] = {}
+    if uploaded_image:
+        graph["8"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_image}}
+        img_ref: list[Any] = ["8", 0]
+    else:
+        pos_text = (
+            f"single 3d asset of {prompt}, full object centered, isolated on solid dark background, "
+            "clean studio lighting, sharp geometric details, isometric three-quarter view"
+        )
+        neg_text = "text, watermark, blurry, cropped, multiple objects, cluttered background, frame, border"
+        graph.update(
+            {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sd_xl_turbo_1.0_fp16.safetensors"}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": pos_text, "clip": ["1", 1]}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": neg_text, "clip": ["1", 1]}},
+                "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+                "5": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler_ancestral"}},
+                "6": {"class_type": "SDTurboScheduler", "inputs": {"model": ["1", 0], "steps": 1, "denoise": 1.0}},
+                "7": {
+                    "class_type": "SamplerCustom",
+                    "inputs": {
+                        "model": ["1", 0], "add_noise": True, "noise_seed": s, "cfg": 1.0,
+                        "positive": ["2", 0], "negative": ["3", 0], "sampler": ["5", 0],
+                        "sigmas": ["6", 0], "latent_image": ["4", 0],
+                    },
+                },
+                "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["1", 2]}},
+            }
+        )
+        img_ref = ["8", 0]
+    graph.update(
+        {
+            "10": {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": "birefnet.safetensors"}},
+            "11": {"class_type": "RemoveBackground", "inputs": {"bg_removal_model": ["10", 0], "image": img_ref, "resolution": 1024}},
+            "12": {
+                "class_type": "ImageCropToMask",
+                "inputs": {
+                    "images": img_ref, "masks": ["11", 0], "width": 1024, "height": 1024,
+                    "pad_factor": 1.05, "grow_mask": 0, "background": "#000000",
+                },
+            },
+            "13": {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": "dino_v3_L_naf_fp32.safetensors"}},
+            "14": {"class_type": "Trellis2Conditioning", "inputs": {"clip_vision_model": ["13", 0], "image": ["12", 0]}},
+            "15": {"class_type": "UNETLoader", "inputs": {"unet_name": "trellis_2_int8_convrot.safetensors", "weight_dtype": "default"}},
+            "16": {"class_type": "VAELoader", "inputs": {"vae_name": "trellis_2_shape_vae_bf16.safetensors"}},
+            "17": {"class_type": "VAELoader", "inputs": {"vae_name": "trellis_2_texture_vae_bf16.safetensors"}},
+            "18": {"class_type": "EmptyTrellis2LatentStructure", "inputs": {"batch_size": 1}},
+            "19": {"class_type": "CFGOverride", "inputs": {"model": ["15", 0], "cfg": 1.0, "start_percent": 0.667, "end_percent": 1.0}},
+            "20": {"class_type": "RescaleCFG", "inputs": {"model": ["19", 0], "multiplier": 0.7}},
+            "21": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["20", 0], "shift": 5.0}},
+            "22": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["21", 0], "seed": s, "steps": 12, "cfg": 7.5, "sampler_name": "euler",
+                    "scheduler": "normal", "positive": ["14", 0], "negative": ["14", 1],
+                    "latent_image": ["18", 0], "denoise": 1.0,
+                },
+            },
+            "23": {"class_type": "VaeDecodeStructureTrellis2", "inputs": {"samples": ["22", 0], "vae": ["16", 0], "resolution": "32"}},
+            "24": {"class_type": "Trellis2ShapeStage", "inputs": {"positive": ["14", 0], "negative": ["14", 1], "voxel": ["23", 0]}},
+            "25": {"class_type": "CFGOverride", "inputs": {"model": ["15", 0], "cfg": 1.0, "start_percent": 0.769, "end_percent": 1.0}},
+            "26": {"class_type": "RescaleCFG", "inputs": {"model": ["25", 0], "multiplier": 0.5}},
+            "27": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["26", 0], "seed": s + 1, "steps": 20, "cfg": 7.5, "sampler_name": "euler",
+                    "scheduler": "normal", "positive": ["24", 0], "negative": ["24", 1],
+                    "latent_image": ["24", 2], "denoise": 1.0,
+                },
+            },
+            "28": {
+                "class_type": "Trellis2UpsampleStage",
+                "inputs": {
+                    "positive": ["24", 0], "negative": ["24", 1], "shape_latent": ["27", 0],
+                    "vae": ["16", 0], "target_resolution": 1024,
+                },
+            },
+            "29": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["26", 0], "seed": s + 2, "steps": 12, "cfg": 7.5, "sampler_name": "euler",
+                    "scheduler": "simple", "positive": ["28", 0], "negative": ["28", 1],
+                    "latent_image": ["28", 2], "denoise": 1.0,
+                },
+            },
+            "30": {"class_type": "VaeDecodeShapeTrellis", "inputs": {"samples": ["29", 0], "vae": ["16", 0]}},
+            "31": {"class_type": "Trellis2TextureStage", "inputs": {"positive": ["28", 0], "negative": ["28", 1], "shape_latent": ["29", 0]}},
+            "32": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["15", 0], "seed": s + 3, "steps": 12, "cfg": 1.0, "sampler_name": "euler",
+                    "scheduler": "normal", "positive": ["31", 0], "negative": ["31", 1],
+                    "latent_image": ["31", 2], "denoise": 1.0,
+                },
+            },
+            "33": {"class_type": "VaeDecodeTextureTrellis", "inputs": {"samples": ["32", 0], "vae": ["17", 0], "shape_subdivides": ["30", 1]}},
+            "34": {"class_type": "DecimateMesh", "inputs": {"mesh": ["30", 0], "target_face_count": 80000, "placement_mode": {"placement_mode": "midpoint"}}},
+            "35": {"class_type": "MeshSmoothNormals", "inputs": {"mesh": ["34", 0], "crease_angle": 180.0}},
+            "36": {"class_type": "UnwrapMesh", "inputs": {"mesh": ["35", 0], "segmenter": "pec", "resolution": 1024, "padding": 1, "weld_distance": 0.0002}},
+            "37": {"class_type": "BakeTextureFromVoxel", "inputs": {"mesh": ["36", 0], "voxel_colors": ["33", 0], "reference_mesh": ["30", 0], "texture_size": 1024}},
+            "38": {"class_type": "ApplyTextureToMesh", "inputs": {"mesh": ["36", 0], "base_color": ["37", 0], "metallic": ["37", 1], "roughness": ["37", 2]}},
+            "39": {"class_type": "SaveGLB", "inputs": {"mesh": ["38", 0], "filename_prefix": "3d/stanley"}},
+        }
+    )
+    return graph
 
 
 @dataclass
@@ -38,6 +157,7 @@ class GeneratedModel:
     method: str
     template: str | None = None
     objects: list[dict[str, Any]] = field(default_factory=list)
+    model_url: str | None = None
     note: str = ""
     error: str | None = None
     estimated: bool = False
@@ -48,6 +168,7 @@ class GeneratedModel:
             "method": self.method,
             "template": self.template,
             "objects": self.objects,
+            "model_url": self.model_url,
             "note": self.note,
             "error": self.error,
             "estimated": self.estimated,
@@ -76,6 +197,13 @@ class ProceduralBackend(GenerationBackend):
     name = "procedural_assembly"
 
     TEMPLATE_KEYWORDS = (
+        # Avant « maison » : « village » contient le mot « villa ».
+        ("village", ("village", "hameau", "bourg", "ville")),
+        ("foret", ("forêt", "foret", "forest", "bosquet", "jungle")),
+        ("montagne", ("montagne", "montagnes", "mountain", "mountains", "massif", "alpes", "colline", "volcan")),
+        ("falaise", ("falaise", "cliff", "paroi rocheuse")),
+        ("riviere", ("rivière", "riviere", "ruisseau", "river", "stream")),
+        ("feu_de_camp", ("feu de camp", "campfire", "foyer")),
         ("robot", ("robot", "automate", "androide", "mecha", "ia")),
         ("maison", ("maison", "house", "batiment", "chalet", "cabane", "villa")),
         ("bonhomme", ("bonhomme", "personnage", "personne", "humain", "person", "human", "garcon", "fille", "homme", "femme")),
@@ -121,14 +249,23 @@ class ProceduralBackend(GenerationBackend):
         template = self._infer_template(prompt)
         color = self._infer_color(prompt)
         if template:
+            notes = {
+                "village": "Village complet : six maisons détaillées, une rue pavée, une place, quatre arbres, un puits et des lampadaires.",
+                "foret": "Forêt dense : quatorze arbres détaillés, sous-bois, rochers, fougères, champignons, falaise, rivière, sentier et feu de camp.",
+                "montagne": "Montagne alpine détaillée : trois pics rocheux enneigés, éperon, crête arrière, plateau herbeux, éboulis et six sapins.",
+                "falaise": "Falaise rocheuse en strates, avec rebords, fissures et éboulis au pied.",
+                "riviere": "Rivière sinueuse avec eau, berges et galets.",
+                "feu_de_camp": "Feu de camp avec foyer de pierres, bûches croisées et flammes lumineuses.",
+            }
+            note = notes.get(
+                template,
+                f"Assemblage procédural « {template} » de primitives, pas une génération 3D par IA. Le modèle est modifiable objet par objet dans la scène.",
+            )
             return GeneratedModel(
                 ok=True,
                 method=self.name,
                 template=template,
-                note=(
-                    f"Assemblage procédural « {template} » de primitives, pas une génération 3D par IA. "
-                    "Le modèle est modifiable objet par objet dans la scène."
-                ),
+                note=note,
             )
         kind = self._infer_primitive(prompt)
         if kind is None:
@@ -189,22 +326,86 @@ class AdapterBackend(GenerationBackend):
 
     name = "external_adapter"
 
-    def __init__(self) -> None:
+    def __init__(self, models_dir: Path | None = None) -> None:
         self.cmd = os.environ.get("STANLEY_3D_GEN_CMD", "").strip()
         self.url = os.environ.get("STANLEY_3D_GEN_URL", "").strip()
+        self.comfy_url = os.environ.get("STANLEY_COMFY_URL", "").strip().rstrip("/")
+        self.models_dir = Path(models_dir) if models_dir is not None else (DATA_DIR / "models3d")
 
     def available(self) -> bool:
-        return bool(self.cmd or self.url)
+        return bool(self.cmd or self.url or self.comfy_url)
 
     def status(self) -> dict[str, Any]:
+        mode = "comfyui_trellis2" if self.comfy_url else ("cmd" if self.cmd else ("http" if self.url else "non_configure"))
         return {
             "name": self.name,
             "available": self.available(),
-            "mode": "cmd" if self.cmd else ("http" if self.url else "non_configure"),
-            "note": "Brancher un moteur texte→3D/image→3D spécialisé via STANLEY_3D_GEN_CMD ou STANLEY_3D_GEN_URL.",
+            "mode": mode,
+            "comfy_url": self.comfy_url or None,
+            "note": "ComfyUI + TRELLIS.2 via STANLEY_COMFY_URL (ou moteur générique via STANLEY_3D_GEN_URL / STANLEY_3D_GEN_CMD).",
         }
 
-    def generate_text(self, prompt: str) -> GeneratedModel:
+    def _save_glb_bytes(self, blob: bytes, hint: str, *, max_bytes: int = 50 * 1024 * 1024) -> str:
+        if not blob or len(blob) > max_bytes:
+            raise Scene3DError("glb_taille_invalide")
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        filename = _safe_glb_name(hint)
+        (self.models_dir / filename).write_bytes(blob)
+        return f"/api/scene3d/models/{filename}"
+
+    def _parse_response(self, data: Any, hint: str) -> GeneratedModel:
+        if not isinstance(data, dict):
+            return GeneratedModel(ok=False, method=self.name, error="reponse_moteur_invalide")
+        if isinstance(data.get("glb_base64"), str) and data["glb_base64"].strip():
+            raw = data["glb_base64"].strip()
+            if "," in raw and raw[:64].lower().startswith("data:"):
+                raw = raw.split(",", 1)[1]
+            blob = base64.b64decode(raw, validate=True)
+            url = self._save_glb_bytes(blob, str(data.get("filename") or hint))
+            return GeneratedModel(
+                ok=True,
+                method=self.name,
+                template="glb_externe",
+                model_url=url,
+                note="Modèle GLB produit par le moteur 3D externe.",
+            )
+        if isinstance(data.get("glb_url"), str) and data["glb_url"].strip():
+            target_url = data["glb_url"].strip()
+            if target_url.startswith("/api/scene3d/models/"):
+                return GeneratedModel(
+                    ok=True,
+                    method=self.name,
+                    template="glb_externe",
+                    model_url=target_url,
+                    note="Modèle GLB produit par le moteur 3D externe.",
+                )
+            parsed = urlparse(target_url)
+            if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                return GeneratedModel(ok=False, method=self.name, error="url_glb_non_locale")
+            import requests
+
+            dl = requests.get(target_url, timeout=60)
+            dl.raise_for_status()
+            url = self._save_glb_bytes(dl.content, str(data.get("filename") or hint))
+            return GeneratedModel(
+                ok=True,
+                method=self.name,
+                template="glb_externe",
+                model_url=url,
+                note="Modèle GLB importé depuis le moteur 3D local.",
+            )
+        objects = data.get("objects")
+        if not isinstance(objects, list):
+            return GeneratedModel(ok=False, method=self.name, error="reponse_moteur_invalide")
+        return GeneratedModel(
+            ok=True,
+            method=self.name,
+            template=str(data.get("template") or "externe"),
+            objects=objects,
+            note="Modèle produit par un adaptateur 3D spécialisé externe.",
+        )
+
+    def _invoke(self, payload: dict[str, Any], hint: str) -> GeneratedModel:
         if not self.available():
             return GeneratedModel(
                 ok=False,
@@ -216,11 +417,11 @@ class AdapterBackend(GenerationBackend):
             if self.cmd:
                 proc = subprocess.run(
                     self.cmd,
-                    input=json.dumps({"prompt": prompt, "mode": "text_to_3d"}),
+                    input=json.dumps(payload),
                     text=True,
                     capture_output=True,
                     shell=True,
-                    timeout=120,
+                    timeout=180,
                     check=False,
                 )
                 if proc.returncode != 0:
@@ -229,25 +430,129 @@ class AdapterBackend(GenerationBackend):
             else:
                 import requests
 
-                resp = requests.post(
-                    self.url,
-                    json={"prompt": prompt, "mode": "text_to_3d"},
-                    timeout=120,
-                )
+                resp = requests.post(self.url, json=payload, timeout=180)
                 resp.raise_for_status()
                 data = resp.json()
-            objects = data.get("objects") if isinstance(data, dict) else None
-            if not isinstance(objects, list):
-                return GeneratedModel(ok=False, method=self.name, error="reponse_moteur_invalide")
-            return GeneratedModel(
-                ok=True,
-                method=self.name,
-                template=str(data.get("template") or "externe"),
-                objects=objects,
-                note="Modèle produit par un adaptateur 3D spécialisé externe.",
-            )
+            return self._parse_response(data, hint)
         except Exception as exc:  # noqa: BLE001
             return GeneratedModel(ok=False, method=self.name, error=f"moteur_3d_erreur:{exc}")
+
+    def _unload_ollama_vram(self, client: Any) -> None:
+        """Décharge les modèles Ollama locaux avant ComfyUI pour préserver la VRAM (10 Go)."""
+        try:
+            ollama_url = (os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").strip().rstrip("/")
+            op = urlparse(ollama_url)
+            if op.scheme not in ("http", "https") or op.hostname not in ("127.0.0.1", "localhost", "::1"):
+                return
+            models: list[str] = []
+            try:
+                ps = client.get(f"{ollama_url}/api/ps", timeout=2.0)
+                if ps.status_code == 200:
+                    for item in (ps.json().get("models") or []):
+                        name = str(item.get("name") or item.get("model") or "").strip()
+                        if name and name not in models:
+                            models.append(name)
+            except Exception:  # noqa: BLE001
+                pass
+            configured = (os.environ.get("OLLAMA_MODEL") or "").strip()
+            if configured and configured not in models:
+                models.append(configured)
+            for m in models:
+                try:
+                    client.post(f"{ollama_url}/api/generate", json={"model": m, "keep_alive": 0}, timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run_comfy(self, *, prompt: str = "", png_bytes: bytes | None = None, hint: str = "model") -> GeneratedModel:
+        import httpx
+
+        parsed = urlparse(self.comfy_url)
+        if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return GeneratedModel(ok=False, method=self.name, error="comfy_url_non_locale")
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                uploaded_name: str | None = None
+                if png_bytes is not None:
+                    up = client.post(
+                        f"{self.comfy_url}/upload/image",
+                        files={"image": (f"stanley_{int(time.time()*1000)}.png", png_bytes, "image/png")},
+                        data={"overwrite": "true"},
+                    )
+                    up.raise_for_status()
+                    uploaded_name = str(up.json().get("name") or "")
+                    if not uploaded_name:
+                        return GeneratedModel(ok=False, method=self.name, error="comfy_upload_echoue")
+
+                self._unload_ollama_vram(client)
+                graph = _build_comfy_trellis_graph(prompt=prompt, uploaded_image=uploaded_name)
+                queued = client.post(f"{self.comfy_url}/prompt", json={"prompt": graph})
+                if queued.status_code == 400:
+                    detail = queued.text
+                    if "value_not_in_list" in detail:
+                        return GeneratedModel(
+                            ok=False,
+                            method=self.name,
+                            error="modeles_comfy_manquants",
+                            note="Modèles TRELLIS.2/SDXL-Turbo manquants dans ComfyUI. Lance scripts/telecharger_modeles_comfy.py.",
+                        )
+                    return GeneratedModel(ok=False, method=self.name, error="comfy_graphe_invalide", note=detail[:240])
+                queued.raise_for_status()
+                prompt_id = str(queued.json().get("prompt_id") or "")
+                if not prompt_id:
+                    return GeneratedModel(ok=False, method=self.name, error="comfy_sans_prompt_id")
+
+                deadline = time.monotonic() + 300.0
+                glb_entry: dict[str, Any] | None = None
+                while time.monotonic() < deadline:
+                    time.sleep(1.0)
+                    hist = client.get(f"{self.comfy_url}/history/{prompt_id}").json()
+                    if prompt_id not in hist:
+                        continue
+                    item = hist[prompt_id]
+                    st = item.get("status") or {}
+                    if st.get("status_str") == "error":
+                        return GeneratedModel(ok=False, method=self.name, error="comfy_execution_erreur")
+                    outputs = (item.get("outputs") or {}).get("39") or {}
+                    for val in outputs.values():
+                        if isinstance(val, list):
+                            for entry in val:
+                                if isinstance(entry, dict) and str(entry.get("filename", "")).lower().endswith(".glb"):
+                                    glb_entry = entry
+                                    break
+                        if glb_entry:
+                            break
+                    if glb_entry or st.get("completed"):
+                        break
+                if not glb_entry:
+                    return GeneratedModel(ok=False, method=self.name, error="comfy_timeout_ou_sans_glb")
+
+                view = client.get(
+                    f"{self.comfy_url}/view",
+                    params={
+                        "filename": glb_entry["filename"],
+                        "subfolder": glb_entry.get("subfolder", ""),
+                        "type": glb_entry.get("type", "output"),
+                    },
+                    timeout=60.0,
+                )
+                view.raise_for_status()
+                url = self._save_glb_bytes(view.content, hint)
+                return GeneratedModel(
+                    ok=True,
+                    method="comfyui_trellis2",
+                    template="trellis2_glb",
+                    model_url=url,
+                    note="Modèle 3D GLB généré localement par ComfyUI + TRELLIS.2.",
+                )
+        except Exception as exc:  # noqa: BLE001
+            return GeneratedModel(ok=False, method=self.name, error=f"comfy_indisponible:{exc}")
+
+    def generate_text(self, prompt: str) -> GeneratedModel:
+        if self.comfy_url:
+            return self._run_comfy(prompt=prompt, hint=prompt)
+        return self._invoke({"prompt": prompt, "mode": "text_to_3d"}, prompt)
 
     def generate_image(self, image_bgr: np.ndarray, prompt: str = "") -> GeneratedModel:
         if not self.available():
@@ -257,13 +562,19 @@ class AdapterBackend(GenerationBackend):
                 error="adaptateur_non_configure",
                 note="Aucun moteur image→3D spécialisé configuré.",
             )
-        # L'adaptateur externe n'est pas branché dans cette version : on le dit.
-        return GeneratedModel(
-            ok=False,
-            method=self.name,
-            error="image_vers_3d_externe_non_implemente",
-            note="Adaptateur externe non implémenté pour image→3D ; relief 2.5D local disponible.",
-        )
+        try:
+            import cv2
+
+            ok, buf = cv2.imencode(".png", image_bgr)
+            if not ok:
+                return GeneratedModel(ok=False, method=self.name, error="encodage_image_impossible")
+            png_bytes = buf.tobytes()
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+        except Exception as exc:  # noqa: BLE001
+            return GeneratedModel(ok=False, method=self.name, error=f"encodage_image_erreur:{exc}")
+        if self.comfy_url:
+            return self._run_comfy(prompt=prompt, png_bytes=png_bytes, hint=prompt or "image")
+        return self._invoke({"prompt": prompt, "image_base64": b64, "mode": "image_to_3d"}, prompt or "image")
 
 
 def reconstruct_image(
@@ -378,10 +689,10 @@ def decode_image_base64(data: str, *, max_bytes: int = 8 * 1024 * 1024) -> np.nd
 class GenerationService:
     """Orchestre procédural d'abord, adaptateur spécialisé si disponible."""
 
-    def __init__(self, store: SceneStore) -> None:
+    def __init__(self, store: SceneStore, models_dir: Path | None = None) -> None:
         self.store = store
         self.procedural = ProceduralBackend()
-        self.adapter = AdapterBackend()
+        self.adapter = AdapterBackend(models_dir=models_dir)
         self._lock = threading.Lock()
 
     def status(self) -> dict[str, Any]:
@@ -409,12 +720,34 @@ class GenerationService:
         if not text:
             raise Scene3DError("prompt_manquant")
         chosen = None
-        if use_adapter and self.adapter.available():
+        if self.adapter.available() and (use_adapter or self.procedural._infer_template(text) is None):
             chosen = self.adapter.generate_text(text)
             if not chosen.ok:
                 chosen = None
         if chosen is None:
             chosen = self.procedural.generate_text(text)
+        if chosen.model_url:
+            imported = self.store.add_imported_model(
+                name or re.sub(r"[^a-zA-Z0-9_-]+", "_", text).strip("_")[:40] or "modele_ia",
+                chosen.model_url,
+                position=position,
+                rotation=rotation,
+                scale=scale,
+                color=color,
+            )
+            return {
+                "ok": True,
+                "method": chosen.method,
+                "template": chosen.template,
+                "model_url": chosen.model_url,
+                "objects": [imported["object"]],
+                "group": None,
+                "children": [],
+                "state": imported["state"],
+                "note": chosen.note,
+                "estimated": False,
+                "model_3d_genere_par_ia": True,
+            }
         created: dict[str, Any] = {"objects": [], "children": []}
         if chosen.template and chosen.method == "procedural_assembly" and not chosen.objects:
             created = self.store.create_procedural_model(
@@ -555,8 +888,24 @@ class GenerationService:
         rows: int = 6,
     ) -> dict[str, Any]:
         image = decode_image_base64(image_b64)
-        if use_adapter and self.adapter.available():
+        if self.adapter.available():
             result = self.adapter.generate_image(image, prompt)
+            if result.ok and result.model_url:
+                imported = self.store.add_imported_model(
+                    name or "image_3d",
+                    result.model_url,
+                    position=position,
+                )
+                return {
+                    "ok": True,
+                    "method": result.method,
+                    "model_url": result.model_url,
+                    "objects": [imported["object"]],
+                    "state": imported["state"],
+                    "note": result.note,
+                    "estimated": False,
+                    "model_3d_genere_par_ia": True,
+                }
             if result.ok and result.objects:
                 return self._insert_objects(result.objects, name=name or "image_3d", note=result.note)
         reconstruction = reconstruct_image(image, prompt=prompt, grid_cols=cols, grid_rows=rows)

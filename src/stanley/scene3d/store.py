@@ -30,6 +30,13 @@ from .models import build_detailed_template, build_extra_details, validate_model
 
 PRIMITIVES = ("box", "sphere", "cylinder", "cone", "plane", "torus")
 MODES = ("lab", "ar_cam", "ar_screen")
+LIGHT_KINDS = ("ambient", "directional", "point", "spot")
+MAX_LIGHTS = 12
+ANIMATION_KINDS = ("none", "rotate", "bob", "pulse")
+DEFAULT_LIGHTS = (
+    {"id": 1, "name": "Ambiante", "kind": "ambient", "color": "#ffffff", "intensity": 0.4, "position": [0.0, 0.0, 0.0], "cast_shadow": False},
+    {"id": 2, "name": "Principale", "kind": "directional", "color": "#ffffff", "intensity": 0.9, "position": [3.0, 6.0, 3.0], "cast_shadow": True},
+)
 MAX_OBJECTS = 500
 MAX_HISTORY = 60
 COLOR_NAMES = {
@@ -61,6 +68,9 @@ KIND_SYNONYMS = {
     "imported": {"imported", "importe", "modele", "model", "fichier", "glb", "obj"},
 }
 TEMPLATE_SYNONYMS = {
+    "village": {"village", "hameau", "bourg", "ville"},
+    "foret": {"foret", "forest", "bosquet", "jungle"},
+    "montagne": {"montagne", "montagnes", "mountain", "massif", "colline", "volcan"},
     "robot": {"robot", "automate"},
     "maison": {"maison", "house"},
     "piscine": {"piscine", "pool"},
@@ -139,6 +149,48 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _default_lights() -> list[dict[str, Any]]:
+    return copy.deepcopy(list(DEFAULT_LIGHTS))
+
+
+def _normalize_animation(raw: Any, base: dict[str, Any] | None = None) -> dict[str, Any]:
+    cur = dict(base) if isinstance(base, dict) else {"kind": "none", "speed": 1.0, "amplitude": 0.25, "axis": "y"}
+    if not isinstance(raw, dict):
+        return cur
+    if "kind" in raw and raw["kind"] is not None:
+        kind = str(raw["kind"]).strip().lower()
+        if kind not in ANIMATION_KINDS:
+            raise Scene3DError(f"animation_invalide:{kind}")
+        cur["kind"] = kind
+    if "axis" in raw and raw["axis"] is not None:
+        axis = str(raw["axis"]).strip().lower()
+        if axis not in ("x", "y", "z"):
+            raise Scene3DError(f"axe_animation_invalide:{axis}")
+        cur["axis"] = axis
+    if "speed" in raw and raw["speed"] is not None:
+        cur["speed"] = round(max(0.05, min(20.0, _finite(raw["speed"], "speed"))), 4)
+    if "amplitude" in raw and raw["amplitude"] is not None:
+        cur["amplitude"] = round(max(0.0, min(10.0, _finite(raw["amplitude"], "amplitude"))), 4)
+    return cur
+
+
+def _normalize_light(item: dict[str, Any], lid: int) -> dict[str, Any]:
+    kind = str(item.get("kind", "point")).strip().lower()
+    if kind not in LIGHT_KINDS:
+        raise Scene3DError(f"lumiere_invalide:{kind}")
+    pos = _vec3(item.get("position"), "position", [2.0, 4.0, 2.0] if kind != "ambient" else [0.0, 0.0, 0.0])
+    _validate_position(pos)
+    return {
+        "id": lid,
+        "name": str(item.get("name") or f"{kind}_{lid}").strip()[:80],
+        "kind": kind,
+        "color": _color(item.get("color"), "#ffffff"),
+        "intensity": round(max(0.0, min(20.0, _finite(item.get("intensity", 1.0), "intensity"))), 4),
+        "position": pos,
+        "cast_shadow": bool(item.get("cast_shadow", False)) and kind in ("directional", "point", "spot"),
+    }
+
+
 class SceneStore:
     """Document 3D actif + historique undo/redo + validation des opérations."""
 
@@ -146,6 +198,8 @@ class SceneStore:
         self._lock = threading.RLock()
         self._event_cb = event_cb
         self._objects: list[dict[str, Any]] = []
+        self._lights: list[dict[str, Any]] = _default_lights()
+        self._next_light_id = len(self._lights) + 1
         self._selected_id: int | None = None
         self._next_id = 1
         self._undo: list[dict[str, Any]] = []
@@ -177,6 +231,7 @@ class SceneStore:
                 "mode": self._mode,
                 "selected_id": self._selected_id,
                 "objects": copy.deepcopy(self._objects),
+                "lights": copy.deepcopy(self._lights),
                 "revision": self._revision,
                 "can_undo": bool(self._undo),
                 "can_redo": bool(self._redo),
@@ -194,7 +249,9 @@ class SceneStore:
                 "mode": self._mode,
                 "selected_id": self._selected_id,
                 "next_id": self._next_id,
+                "next_light_id": self._next_light_id,
                 "objects": copy.deepcopy(self._objects),
+                "lights": copy.deepcopy(self._lights),
             }
 
     def load_document(self, doc: dict[str, Any], *, scene_name: str | None = None) -> dict[str, Any]:
@@ -221,10 +278,32 @@ class SceneStore:
                 normalized.append(self._normalize_loaded_object(item, oid))
             except Exception:
                 continue
+        raw_lights = doc.get("lights")
+        norm_lights: list[dict[str, Any]] = []
+        max_lid = 0
+        if isinstance(raw_lights, list):
+            seen_lids: set[int] = set()
+            for item in raw_lights[:MAX_LIGHTS]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    lid = int(item.get("id", 0) or 0)
+                    if lid <= 0 or lid in seen_lids:
+                        lid = max(seen_lids, default=0) + 1
+                    seen_lids.add(lid)
+                    max_lid = max(max_lid, lid)
+                    norm_lights.append(_normalize_light(item, lid))
+                except Exception:
+                    continue
+        if not norm_lights:
+            norm_lights = _default_lights()
+            max_lid = len(norm_lights)
         with self._lock:
             self._push_undo_locked()
             self._objects = normalized
+            self._lights = norm_lights
             self._next_id = max(int(doc.get("next_id", 1) or 1), max_id + 1)
+            self._next_light_id = max(int(doc.get("next_light_id", 1) or 1), max_lid + 1)
             self._selected_id = doc.get("selected_id") if isinstance(doc.get("selected_id"), int) else None
             if self._selected_id is not None and not any(o["id"] == self._selected_id for o in self._objects):
                 self._selected_id = None
@@ -265,6 +344,7 @@ class SceneStore:
             "scale": scale,
             "size": size,
             "material": material,
+            "animation": _normalize_animation(item.get("animation")),
             "model_url": item.get("model_url") if isinstance(item.get("model_url"), str) else None,
             "template": item.get("template") if isinstance(item.get("template"), str) else None,
             "note": str(item.get("note", ""))[:240],
@@ -276,6 +356,8 @@ class SceneStore:
         with self._lock:
             self._push_undo_locked()
             self._objects = []
+            self._lights = _default_lights()
+            self._next_light_id = len(self._lights) + 1
             self._selected_id = None
             self._scene_name = scene_name
             self._redo.clear()
@@ -288,6 +370,8 @@ class SceneStore:
     def _snapshot_locked(self) -> dict[str, Any]:
         return {
             "objects": copy.deepcopy(self._objects),
+            "lights": copy.deepcopy(self._lights),
+            "next_light_id": self._next_light_id,
             "selected_id": self._selected_id,
             "next_id": self._next_id,
         }
@@ -311,6 +395,8 @@ class SceneStore:
             self._redo.append(self._snapshot_locked())
             snap = self._undo.pop()
             self._objects = snap["objects"]
+            self._lights = snap.get("lights", _default_lights())
+            self._next_light_id = snap.get("next_light_id", len(self._lights) + 1)
             self._selected_id = snap["selected_id"]
             self._next_id = snap["next_id"]
             self._revision += 1
@@ -327,6 +413,8 @@ class SceneStore:
             self._undo.append(self._snapshot_locked())
             snap = self._redo.pop()
             self._objects = snap["objects"]
+            self._lights = snap.get("lights", _default_lights())
+            self._next_light_id = snap.get("next_light_id", len(self._lights) + 1)
             self._selected_id = snap["selected_id"]
             self._next_id = snap["next_id"]
             self._revision += 1
@@ -527,6 +615,7 @@ class SceneStore:
             "scale": list(spec.get("scale", [1.0, 1.0, 1.0])),
             "size": list(spec.get("size", [1.0, 1.0, 1.0])),
             "material": copy.deepcopy(spec.get("material")),
+            "animation": _normalize_animation(spec.get("animation")),
             "model_url": spec.get("model_url"),
             "template": spec.get("template"),
             "note": str(spec.get("note", ""))[:240],
@@ -772,6 +861,22 @@ class SceneStore:
             raise Scene3DError("facteur_echelle_invalide")
         base_scale = [v * sf for v in base_scale]
         main_color = _color(color, "#c5c24d")
+        if tpl in ("village", "hameau", "bourg", "ville"):
+            return self._create_village(
+                name=name,
+                position=base_pos,
+                rotation=base_rot,
+                scale=base_scale,
+                color=color,
+            )
+        if tpl in ("foret", "forest", "bosquet", "jungle"):
+            return self._create_forest(
+                name=name,
+                position=base_pos,
+                rotation=base_rot,
+                scale=base_scale,
+                color=color,
+            )
         parts: list[dict[str, Any]] = []
         detailed = build_detailed_template(tpl, main_color)
         if detailed is not None:
@@ -865,6 +970,135 @@ class SceneStore:
             **result,
             "state": state,
             "note": "Assemblage procédural de primitives, pas une génération 3D par IA.",
+        }
+
+    def _create_village(
+        self,
+        *,
+        name: str | None,
+        position: list[float],
+        rotation: list[float],
+        scale: list[float],
+        color: str | None,
+    ) -> dict[str, Any]:
+        """Crée un petit village composé de bâtiments, rues et mobilier."""
+        root_name = (name or "village").strip()[:60] or "village"
+        house_palette = [
+            "#d8c6a5", "#c98e69", "#a9b79e", "#d7d1bb", "#c9a7a0", "#c6b67d",
+        ]
+        if color:
+            house_palette = [_color(color, "#d8c6a5")] * len(house_palette)
+        house_specs = [
+            ("maison_ouest_1", [-4.45, 0, -5.3], [0, 90, 0], house_palette[0]),
+            ("maison_ouest_2", [-4.45, 0, 0], [0, 90, 0], house_palette[1]),
+            ("maison_ouest_3", [-4.45, 0, 5.3], [0, 90, 0], house_palette[2]),
+            ("maison_est_1", [4.45, 0, -5.3], [0, -90, 0], house_palette[3]),
+            ("maison_est_2", [4.45, 0, 0], [0, -90, 0], house_palette[4]),
+            ("maison_est_3", [4.45, 0, 5.3], [0, -90, 0], house_palette[5]),
+        ]
+        house_parts = build_detailed_template("maison", house_palette[0]) or []
+        tree_parts = build_detailed_template("arbre", "#347e45") or []
+        if not house_parts or not tree_parts:
+            raise Scene3DError("templates_village_indisponibles")
+        for label, parts in (("maison", house_parts), ("arbre", tree_parts)):
+            report = validate_model_definition({"parts": parts})
+            if not report["valid"]:
+                raise Scene3DError(f"modele_village_{label}_invalide:" + ";".join(report["errors"][:4]))
+
+        tree_specs = [
+            ("arbre_entree_ouest", [-5.0, 0, -10.0]),
+            ("arbre_entree_est", [5.0, 0, -10.0]),
+            ("arbre_place_ouest", [-5.0, 0, 10.0]),
+            ("arbre_place_est", [5.0, 0, 10.0]),
+        ]
+        direct_parts: list[dict[str, Any]] = [
+            {"kind": "box", "suffix": "terrain_herbe", "position": [0, -0.07, 0], "size": [14.2, 0.14, 23.2], "color": "#56784b"},
+            {"kind": "box", "suffix": "route_pavee", "position": [0, 0.02, 0], "size": [2.8, 0.08, 22.2], "color": "#827d73"},
+            {"kind": "box", "suffix": "bordure_ouest", "position": [-1.52, 0.09, 0], "size": [0.18, 0.14, 22.2], "color": "#c4b8a2"},
+            {"kind": "box", "suffix": "bordure_est", "position": [1.52, 0.09, 0], "size": [0.18, 0.14, 22.2], "color": "#c4b8a2"},
+            {"kind": "box", "suffix": "place_centrale", "position": [0, 0.09, 8.6], "size": [6.8, 0.12, 4.8], "color": "#b4a890"},
+            {"kind": "box", "suffix": "puits_socle", "position": [0, 0.23, 8.7], "size": [1.55, 0.24, 1.55], "color": "#776c5d"},
+            {"kind": "cylinder", "suffix": "puits_pierre", "position": [0, 0.65, 8.7], "size": [1.2, 0.72, 1.2], "color": "#aaa08e"},
+            {"kind": "cylinder", "suffix": "puits_eau", "position": [0, 1.02, 8.7], "size": [0.78, 0.04, 0.78], "color": "#4f9fc0", "material": {"metalness": 0.2, "roughness": 0.2}},
+            {"kind": "cylinder", "suffix": "puits_poteau_gauche", "position": [-0.56, 1.3, 8.7], "size": [0.12, 1.05, 0.12], "color": "#65452e"},
+            {"kind": "cylinder", "suffix": "puits_poteau_droit", "position": [0.56, 1.3, 8.7], "size": [0.12, 1.05, 0.12], "color": "#65452e"},
+            {"kind": "box", "suffix": "puits_traverse", "position": [0, 1.82, 8.7], "size": [1.42, 0.14, 0.16], "color": "#65452e"},
+            {"kind": "cone", "suffix": "puits_toit", "position": [0, 2.13, 8.7], "size": [1.75, 0.62, 1.75], "color": "#8a4935"},
+            {"kind": "cylinder", "suffix": "puits_manivelle", "position": [0.72, 1.45, 8.7], "size": [0.08, 0.5, 0.08], "color": "#bf9c5e", "rotation": [0, 0, 90]},
+            {"kind": "box", "suffix": "puits_seau", "position": [0, 1.24, 8.7], "size": [0.28, 0.28, 0.28], "color": "#8c6745"},
+            {"kind": "box", "suffix": "panneau_pied_gauche", "position": [-0.85, 0.72, -10.6], "size": [0.12, 1.35, 0.12], "color": "#67472f"},
+            {"kind": "box", "suffix": "panneau_pied_droit", "position": [0.85, 0.72, -10.6], "size": [0.12, 1.35, 0.12], "color": "#67472f"},
+            {"kind": "box", "suffix": "panneau_village", "position": [0, 1.35, -10.6], "size": [1.95, 0.48, 0.16], "color": "#947148"},
+        ]
+        for side in (-1, 1):
+            for z in (-4.2, 4.2):
+                direct_parts.extend([
+                    {"kind": "cylinder", "suffix": f"lampadaire_{side}_{z}_pied", "position": [side * 1.93, 0.94, z], "size": [0.12, 1.88, 0.12], "color": "#35424a"},
+                    {"kind": "sphere", "suffix": f"lampadaire_{side}_{z}_lampe", "position": [side * 1.93, 1.98, z], "size": [0.3, 0.3, 0.3], "color": "#ffd889", "material": {"emissive": "#ffc86b", "emissive_intensity": 1.1}},
+                ])
+        for side in (-1, 1):
+            for z in (-5.3, 0, 5.3):
+                direct_parts.append({
+                    "kind": "box", "suffix": f"allee_maison_{side}_{z}",
+                    "position": [side * 2.45, 0.12, z], "size": [1.55, 0.06, 0.86], "color": "#c6baa5",
+                })
+        for side in (-1, 1):
+            direct_parts.extend([
+                {"kind": "box", "suffix": f"banc_{side}_assise", "position": [side * 2.3, 0.45, 8.6], "size": [0.46, 0.12, 1.45], "color": "#704d35"},
+                {"kind": "box", "suffix": f"banc_{side}_pied_1", "position": [side * 2.3, 0.22, 8.1], "size": [0.42, 0.46, 0.12], "color": "#51463d"},
+                {"kind": "box", "suffix": f"banc_{side}_pied_2", "position": [side * 2.3, 0.22, 9.1], "size": [0.42, 0.46, 0.12], "color": "#51463d"},
+            ])
+
+        total_objects = 1 + len(direct_parts) + sum(1 + len(house_parts) for _ in house_specs) + sum(1 + len(tree_parts) for _ in tree_specs)
+        descendants: list[dict[str, Any]] = []
+        with self._lock:
+            if len(self._objects) + total_objects > MAX_OBJECTS:
+                raise Scene3DError("limite_objets_atteinte")
+            self._push_undo_locked()
+            village = self._new_object_locked({
+                "kind": "group", "name": root_name, "position": position,
+                "rotation": rotation, "scale": scale, "size": [1, 1, 1],
+                "material": self._default_material(color or "#b9a17c"), "template": "village",
+                "note": "village procédural : six maisons, quatre arbres, route pavée, place, puits et lampadaires",
+            })
+
+            def add_part(parent_id: int, prefix: str, idx: int, part: dict[str, Any]) -> dict[str, Any]:
+                child = self._new_object_locked({
+                    "kind": part["kind"], "name": f"{prefix}_{part.get('suffix', idx)}"[:80],
+                    "parent_id": parent_id, "position": part.get("position", [0, 0, 0]),
+                    "rotation": part.get("rotation", [0, 0, 0]), "scale": part.get("scale", [1, 1, 1]),
+                    "size": part.get("size", [1, 1, 1]),
+                    "material": self._default_material(part.get("color") or "#c5c24d", **(part.get("material") or {})),
+                    "note": f"élément de {prefix}",
+                })
+                descendants.append(copy.deepcopy(child))
+                return child
+
+            def add_subgroup(label: str, template: str, pos: list[float], rot: list[float], factor: float, parts: list[dict[str, Any]], wall_color: str) -> None:
+                group_name = f"{root_name}_{label}"[:80]
+                subgroup = self._new_object_locked({
+                    "kind": "group", "name": group_name, "parent_id": village["id"],
+                    "position": pos, "rotation": rot, "scale": [factor, factor, factor],
+                    "size": [1, 1, 1], "material": self._default_material(wall_color), "template": template,
+                    "note": f"{template} détaillé du village",
+                })
+                descendants.append(copy.deepcopy(subgroup))
+                for idx, part in enumerate(parts):
+                    add_part(subgroup["id"], group_name, idx, part)
+
+            for label, pos, rot, wall_color in house_specs:
+                add_subgroup(label, "maison", pos, rot, 0.56, build_detailed_template("maison", wall_color) or [], wall_color)
+            for label, pos in tree_specs:
+                add_subgroup(label, "arbre", pos, [0, 0, 0], 0.53, tree_parts, "#347e45")
+            for idx, part in enumerate(direct_parts):
+                add_part(village["id"], root_name, idx, part)
+            self._selected_id = village["id"]
+            state = self.state()
+        self._commit("create_village")
+        return {
+            "ok": True, "group": copy.deepcopy(village), "children": descendants,
+            "state": state, "note": "Village assemblé : six maisons détaillées, une rue, une place, quatre arbres et du mobilier.",
+            "components": {"maisons": len(house_specs), "arbres": len(tree_specs), "elements_decor": len(direct_parts)},
         }
 
     def create_model_from_definition(
@@ -1506,6 +1740,7 @@ class SceneStore:
         size: Any = None,
         material: Any = None,
         color: str | None = None,
+        animation: Any = None,
         note: str | None = None,
         parent_id: Any = None,
         update_parent: bool = False,
@@ -1540,6 +1775,8 @@ class SceneStore:
                 obj["note"] = str(note)[:240]
             if update_parent:
                 obj["parent_id"] = int(parent_id) if parent_id is not None else None
+            if animation is not None:
+                obj["animation"] = _normalize_animation(animation, obj.get("animation"))
             mat = copy.deepcopy(obj["material"])
             if isinstance(material, dict):
                 for key, value in material.items():
@@ -1563,6 +1800,131 @@ class SceneStore:
             state = self.state()
         self._commit("update_object")
         return {"ok": True, "object": changed, "state": state}
+
+    # ------------------------------------------------------------- animations
+    def set_animation(
+        self,
+        *,
+        name: Any = None,
+        id: Any = None,
+        objects: Any = None,
+        kind: str = "none",
+        speed: float | None = None,
+        amplitude: float | None = None,
+        axis: str | None = None,
+    ) -> dict[str, Any]:
+        refs = self._target_refs(name, id, objects)
+        patch: dict[str, Any] = {"kind": kind}
+        if speed is not None:
+            patch["speed"] = speed
+        if amplitude is not None:
+            patch["amplitude"] = amplitude
+        if axis is not None:
+            patch["axis"] = axis
+        with self._lock:
+            targets = self._resolve_targets_locked(refs)
+            self._push_undo_locked()
+            updated = []
+            for obj in targets:
+                obj["animation"] = _normalize_animation(patch, obj.get("animation"))
+                obj["updated_at"] = _now_iso()
+                updated.append(copy.deepcopy(obj))
+            state = self.state()
+        self._commit("set_animation")
+        return {"ok": True, "objects": updated, "state": state}
+
+    # ------------------------------------------------------------- lumières
+    def list_lights(self) -> dict[str, Any]:
+        with self._lock:
+            return {"ok": True, "lights": copy.deepcopy(self._lights)}
+
+    def add_light(
+        self,
+        kind: str = "point",
+        *,
+        name: str | None = None,
+        color: str = "#ffffff",
+        intensity: float = 1.0,
+        position: Any = None,
+        cast_shadow: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if len(self._lights) >= MAX_LIGHTS:
+                raise Scene3DError("limite_lumieres_atteinte")
+            lid = self._next_light_id
+            light = _normalize_light(
+                {
+                    "name": name,
+                    "kind": kind,
+                    "color": color,
+                    "intensity": intensity,
+                    "position": position,
+                    "cast_shadow": cast_shadow,
+                },
+                lid,
+            )
+            self._push_undo_locked()
+            self._next_light_id = lid + 1
+            self._lights.append(light)
+            saved = copy.deepcopy(light)
+            state = self.state()
+        self._commit("add_light")
+        return {"ok": True, "light": saved, "state": state}
+
+    def update_light(
+        self,
+        light_id: Any,
+        *,
+        name: str | None = None,
+        color: str | None = None,
+        intensity: float | None = None,
+        position: Any = None,
+        cast_shadow: bool | None = None,
+    ) -> dict[str, Any]:
+        try:
+            lid = int(light_id)
+        except (TypeError, ValueError) as exc:
+            raise Scene3DError("id_lumiere_invalide") from exc
+        with self._lock:
+            target = next((l for l in self._lights if l["id"] == lid), None)
+            if target is None:
+                raise Scene3DError("lumiere_introuvable")
+            self._push_undo_locked()
+            merged = dict(target)
+            if name is not None:
+                clean = str(name).strip()[:80]
+                if clean:
+                    merged["name"] = clean
+            if color is not None:
+                merged["color"] = color
+            if intensity is not None:
+                merged["intensity"] = intensity
+            if position is not None:
+                merged["position"] = position
+            if cast_shadow is not None:
+                merged["cast_shadow"] = cast_shadow
+            normalized = _normalize_light(merged, lid)
+            target.clear()
+            target.update(normalized)
+            saved = copy.deepcopy(target)
+            state = self.state()
+        self._commit("update_light")
+        return {"ok": True, "light": saved, "state": state}
+
+    def delete_light(self, light_id: Any) -> dict[str, Any]:
+        try:
+            lid = int(light_id)
+        except (TypeError, ValueError) as exc:
+            raise Scene3DError("id_lumiere_invalide") from exc
+        with self._lock:
+            idx = next((i for i, l in enumerate(self._lights) if l["id"] == lid), None)
+            if idx is None:
+                raise Scene3DError("lumiere_introuvable")
+            self._push_undo_locked()
+            removed = self._lights.pop(idx)
+            state = self.state()
+        self._commit("delete_light")
+        return {"ok": True, "deleted": removed, "state": state}
 
     # ------------------------------------------------------------- modes
     def set_mode(self, mode: str) -> dict[str, Any]:

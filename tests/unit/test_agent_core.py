@@ -516,3 +516,24 @@ def test_assistant_utilise_boucle_agent(tmp_path):
     assert cam.position.pan == pytest.approx(8.0)
     # Les échanges restent mémorisés dans l'historique texte.
     assert store.count_messages() >= 2
+
+
+def test_agent_bloque_fuite_resultat_outil(tmp_path):
+    agent, llm, _, _ = _agent(
+        tmp_path / "leak1",
+        ['[Résultat outil get_scene_objects] {"objects": []}', "Aucun objet trouvé."],
+    )
+    res = asyncio.run(agent.run("supprime ça"))
+    assert res.text == "Aucun objet trouvé."
+    assert len(llm.calls) == 2
+
+    agent2, _, _, _ = _agent(
+        tmp_path / "leak2",
+        [
+            '[Résultat outil get_scene_objects] {"objects": []}',
+            '[Résultat outil get_scene_objects] {"objects": []}',
+        ],
+    )
+    res2 = asyncio.run(agent2.run("supprime ça"))
+    assert "Résultat outil" not in res2.text
+    assert res2.data.get("leaked_tool_result") is True

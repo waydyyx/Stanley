@@ -35,8 +35,8 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def make_assistant(bus, store, menu, fake=None):
-    return Assistant(store, bus, menu, logger=logging.getLogger("test"), llm_chat=fake or FakeLLM())
+def make_assistant(bus, store, menu, fake=None, **kwargs):
+    return Assistant(store, bus, menu, logger=logging.getLogger("test"), llm_chat=fake or FakeLLM(), **kwargs)
 
 
 def test_heure_locale(env_parts):
@@ -93,6 +93,49 @@ def test_menu_par_la_voix(env_parts):
     assert menu.menu_open
     assert run(assistant.handle_text("ferme le menu")).action == "menu_close"
     assert not menu.menu_open
+
+
+def test_suivi_camera_activable_et_desactivable_par_la_voix(env_parts):
+    bus, store, menu = env_parts
+
+    class FakeVision:
+        def __init__(self):
+            self.modes = []
+
+        def set_mode(self, mode):
+            self.modes.append(mode)
+
+    class FakeCamera:
+        is_emergency = False
+
+    vision = FakeVision()
+    assistant = make_assistant(bus, store, menu, vision_active=vision, camera=FakeCamera())
+    enabled = run(assistant.handle_text("Stanley, active le mode suivi IA"))
+    disabled = run(assistant.handle_text("Stanley, désactive le suivi IA"))
+
+    assert enabled.action == "camera_follow_started"
+    assert disabled.action == "camera_follow_stopped"
+    assert vision.modes == ["follow", "off"]
+
+
+def test_suivi_camera_respecte_arret_urgence(env_parts):
+    bus, store, menu = env_parts
+
+    class FakeVision:
+        modes = []
+
+        def set_mode(self, mode):
+            self.modes.append(mode)
+
+    class EmergencyCamera:
+        is_emergency = True
+
+    vision = FakeVision()
+    assistant = make_assistant(bus, store, menu, vision_active=vision, camera=EmergencyCamera())
+    reply = run(assistant.handle_text("active le mode suivi IA"))
+
+    assert reply.action == "camera_follow_blocked"
+    assert vision.modes == []
 
 
 def test_llm_utilise_et_memorise(env_parts):

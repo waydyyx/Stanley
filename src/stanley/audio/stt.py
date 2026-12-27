@@ -27,7 +27,8 @@ STT_MODEL_CHOICES = ("small", "medium", "large-v3-turbo")
 PROJECT_VOCABULARY = (
     "Stanley, Dylan, scène 3D, cube, sphère, cylindre, cône, tore, plan, "
     "LAB, AR CAM, AR SCREEN, Blender, modèle procédural, ancrage, hiérarchie, "
-    "forêt, arbres, planter, placer, à côté, devant, derrière, regrouper, décorer, plusieurs"
+    "forêt, arbres, planter, placer, à côté, devant, derrière, regrouper, décorer, plusieurs, "
+    "suivi caméra, mode suivi, caméra motorisée, suis-moi, arrête le suivi"
 )
 
 

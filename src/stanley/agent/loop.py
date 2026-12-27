@@ -34,6 +34,9 @@ class AgentResult:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+_RE_LEAKED_TOOL_RESULT = re.compile(r"\[R[ée]sultat\s+outil\b", re.I)
+
+
 def _strip_fences(text: str) -> str:
     raw = (text or "").strip()
     m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw, flags=re.S | re.I)
@@ -165,6 +168,8 @@ class StanleyAgent:
             "- Pour voir de plus près, centre l'objet et utilise zoom_in si disponible, sans prétendre "
             "toujours que le zoom a fonctionné.\n"
             "- Ne prétends jamais avoir bougé, zoomé ou mémorisé si l'outil a renvoyé une erreur.\n"
+            "- Ne recopie jamais un message [Résultat outil ...] dans ta réponse.\n"
+            "- Pour éclairer la scène 3D (lumière, lampe, éclairage, soleil éclairant), utilise add_light/update_light, pas une simple sphère.\n"
             "- Pour une remarque spontanée, évite le bavardage inutile et les répétitions.\n"
         )
         if mode == "chat":
@@ -215,8 +220,9 @@ class StanleyAgent:
         limit = max(0, min(int(limit), 12))
         tool_calls: list[dict[str, Any]] = []
         steps = 0
+        leak_retried = False
 
-        for _ in range(limit + 1):
+        for _ in range(limit + 2):
             if self.is_cancelled():
                 return self._interrupted(t0, last_provider, last_model, steps, tool_calls)
             reply = await self.llm_chat(messages, logger=self.log)
@@ -227,6 +233,31 @@ class StanleyAgent:
             say, tool, args = parse_agent_output(raw_text)
 
             if tool is None:
+                if _RE_LEAKED_TOOL_RESULT.search(say):
+                    if not leak_retried:
+                        leak_retried = True
+                        messages.append({"role": "assistant", "content": raw_text})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Ne recopie jamais [Résultat outil ...]. "
+                                    "Si tu dois agir, réponds UNIQUEMENT en JSON "
+                                    '{"tool": "nom_outil", "args": {...}}. '
+                                    "Sinon réponds naturellement en 1 à 2 phrases en français."
+                                ),
+                            }
+                        )
+                        continue
+                    return AgentResult(
+                        text="Je n'ai pas réussi à exécuter correctement l'action demandée. Peux-tu reformuler ?",
+                        provider=last_provider,
+                        model=last_model,
+                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        steps=steps,
+                        tool_calls=tool_calls,
+                        data={"mode": mode, "leaked_tool_result": True},
+                    )
                 return AgentResult(
                     text=say.strip() or "Je n'ai rien à dire, bizarre.",
                     provider=last_provider,

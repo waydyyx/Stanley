@@ -11,6 +11,7 @@ from stanley.brain.assistant import Assistant
 from stanley.bus import EventBus
 from stanley.controller import MenuController
 from stanley.memory.store import MemoryStore
+from stanley.scene3d.generation import GenerationService
 from stanley.scene3d.models import (
     MAX_MODEL_PARTS,
     build_detailed_template,
@@ -35,6 +36,10 @@ def test_detailed_templates_are_valid_and_named():
     assert r_person["valid"], r_person["errors"]
     house_names = {p["suffix"] for p in house}
     assert {"murs", "toit_pan_gauche", "toit_pan_droit", "porte", "porte_poignee", "fenetre_vitre", "cheminee"} <= house_names
+    roof = {p["suffix"]: p for p in house if p["suffix"].startswith("toit_")}
+    assert roof["toit_pan_gauche"]["rotation"][2] == 35
+    assert roof["toit_pan_droit"]["rotation"][2] == -35
+    assert roof["toit_faitage"]["position"][1] == pytest.approx(3.76)
     person_names = {p["suffix"] for p in person}
     assert {"tete", "cou", "torse", "bras_gauche", "main_droite", "jambe_droite", "pied_gauche", "chaussure_droite"} <= person_names
 
@@ -69,7 +74,7 @@ def test_store_creates_detailed_group_and_loads_roundtrip():
     assert result["ok"]
     group = result["group"]
     assert group["kind"] == "group"
-    assert len(result["children"]) == 31
+    assert len(result["children"]) == 36
     assert all(child["parent_id"] == group["id"] for child in result["children"])
     names = {c["name"] for c in result["children"]}
     assert "maison_porte" in names and "maison_poignee" not in names
@@ -78,6 +83,20 @@ def test_store_creates_detailed_group_and_loads_roundtrip():
     other = SceneStore()
     other.load_document(doc)
     assert len(other.state()["objects"]) == len(store.state()["objects"])
+
+
+def test_prompt_village_cree_un_bourg_complet_avec_plusieurs_maisons():
+    store = SceneStore()
+    result = GenerationService(store).generate_text("Fais-moi un village médiéval avec une rue")
+    state = result["state"]
+    village = result["group"]
+    groups = [obj for obj in state["objects"] if obj["parent_id"] == village["id"] and obj["kind"] == "group"]
+
+    assert result["template"] == "village"
+    assert len([obj for obj in groups if obj["template"] == "maison"]) == 6
+    assert len([obj for obj in groups if obj["template"] == "arbre"]) == 4
+    assert len(state["objects"]) > 300
+    assert "puits" in result["note"]
 
 
 def test_group_color_propagates_to_children_and_transform_keeps_children_local():
@@ -140,3 +159,132 @@ def test_voice_commands_paint_detailed_part_and_add_details(tmp_path):
     reply3 = asyncio.run(assistant.handle_text("ajoute encore des détails"))
     assert reply3.action == "model_details"
     assert reply3.data["added"] == 0
+
+
+def test_prompt_montagne_cree_un_massif_detaille_et_add_details():
+    from stanley.scene3d.models import build_extra_details
+
+    mountain = build_detailed_template("montagne")
+    assert mountain is not None
+    report = validate_model_definition({"parts": mountain})
+    assert report["valid"], report["errors"]
+    assert len(mountain) >= 30
+
+    store = SceneStore()
+    result = GenerationService(store).generate_text("fais une montagne avec de la neige")
+    assert result["template"] == "montagne"
+    names = {c["name"] for c in result["children"]}
+    assert any("pic_principal" in n for n in names)
+    assert any("neige_pic_principal" in n for n in names)
+    assert any("sapin_tronc_" in n for n in names)
+
+    added = store.add_model_details(id=result["group"]["id"])
+    assert added["added"] >= 5
+    assert build_extra_details("inconnu", set()) == []
+
+
+def test_adapter_backend_importe_glb_et_refuse_url_distante(tmp_path, monkeypatch):
+    import base64
+
+    from stanley.scene3d.generation import AdapterBackend
+
+    fake_glb = b"glTF\x02\x00\x00\x00" + b"\x00" * 16
+    b64 = base64.b64encode(fake_glb).decode("ascii")
+    monkeypatch.delenv("STANLEY_COMFY_URL", raising=False)
+    monkeypatch.setenv("STANLEY_3D_GEN_URL", "http://127.0.0.1:8189/generate")
+
+    store = SceneStore()
+    service = GenerationService(store, models_dir=tmp_path)
+    monkeypatch.setattr(
+        service.adapter,
+        "_invoke",
+        lambda payload, hint: service.adapter._parse_response({"glb_base64": b64, "filename": "dragon"}, hint),
+    )
+
+    # Prompt hors template -> utilise automatiquement l'adaptateur externe
+    res = service.generate_text("fais un dragon volant")
+    assert res["ok"] is True
+    assert res["model_3d_genere_par_ia"] is True
+    assert res["model_url"].startswith("/api/scene3d/models/dragon_")
+    saved_name = res["model_url"].split("/")[-1]
+    assert (tmp_path / saved_name).read_bytes() == fake_glb
+    assert res["objects"][0]["kind"] == "imported"
+
+    # Sécurité : URL non locale refusée
+    bad = AdapterBackend(models_dir=tmp_path)._parse_response(
+        {"glb_url": "https://example.com/evil.glb"}, "evil"
+    )
+    assert bad.ok is False
+    assert bad.error == "url_glb_non_locale"
+
+
+def test_comfy_trellis_graph_et_client_simule(tmp_path, monkeypatch):
+    import httpx
+
+    from stanley.scene3d.generation import AdapterBackend, _build_comfy_trellis_graph
+
+    g_txt = _build_comfy_trellis_graph(prompt="medieval sword", seed=10)
+    assert g_txt["1"]["class_type"] == "CheckpointLoaderSimple"
+    assert g_txt["39"]["class_type"] == "SaveGLB"
+
+    g_img = _build_comfy_trellis_graph(uploaded_image="in.png", seed=10)
+    assert "1" not in g_img and g_img["8"]["class_type"] == "LoadImage"
+
+    fake_glb = b"glTF\x02\x00\x00\x00" + b"\x00" * 16
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "p1"})
+        if request.url.path == "/history/p1":
+            return httpx.Response(
+                200,
+                json={
+                    "p1": {
+                        "status": {"completed": True, "status_str": "success"},
+                        "outputs": {"39": {"3d": [{"filename": "stanley_00001_.glb", "subfolder": "3d", "type": "output"}]}},
+                    }
+                },
+            )
+        if request.url.path == "/view":
+            return httpx.Response(200, content=fake_glb)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=transport))
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.setenv("STANLEY_COMFY_URL", "http://127.0.0.1:8188")
+
+    backend = AdapterBackend(models_dir=tmp_path)
+    out = backend.generate_text("wooden chest")
+    assert out.ok is True
+    assert out.method == "comfyui_trellis2"
+    assert out.model_url and out.model_url.startswith("/api/scene3d/models/wooden_chest_")
+
+    # Sécurité : ComfyUI distant refusé
+    monkeypatch.setenv("STANLEY_COMFY_URL", "http://evil.example.com:8188")
+    assert AdapterBackend(models_dir=tmp_path).generate_text("x").error == "comfy_url_non_locale"
+
+
+def test_unload_ollama_vram_envoie_keep_alive_zero(tmp_path, monkeypatch):
+    import json
+    import httpx
+
+    from stanley.scene3d.generation import AdapterBackend
+
+    calls: list[tuple[str, dict | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append((request.url.path, body))
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": "qwen3.5:9b"}]})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setenv("OLLAMA_URL", "http://127.0.0.1:11434")
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        AdapterBackend(models_dir=tmp_path)._unload_ollama_vram(client)
+
+    assert ("/api/ps", None) in calls
+    assert ("/api/generate", {"model": "qwen3.5:9b", "keep_alive": 0}) in calls

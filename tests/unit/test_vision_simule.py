@@ -47,6 +47,7 @@ class FakeVideo:
 class FakeCapture:
     def __init__(self, settings) -> None:
         self.backend_name = "SIMU"
+        self.active_index = settings.camera_index
         self.actual_width = 64
         self.actual_height = 48
         self.video = FakeVideo()

@@ -1109,13 +1109,59 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
                 raise ToolError("bibliotheque_scenes_indisponible")
             return {"ok": True, "scenes": ctx.scene_library.list_scenes()}
 
+        def set_animation(
+            name: str | None = None,
+            id: int | None = None,
+            kind: str = "rotate",
+            speed: float = 1.0,
+            amplitude: float = 0.25,
+            axis: str = "y",
+            objects: Any = None,
+        ) -> dict:
+            return _scene_call(
+                scene.set_animation, name=name, id=id, objects=objects,
+                kind=kind, speed=speed, amplitude=amplitude, axis=axis,
+            )
+
+        def list_lights() -> dict:
+            return _scene_call(scene.list_lights)
+
+        def add_light(
+            kind: str = "point",
+            name: str | None = None,
+            color: str = "#ffffff",
+            intensity: float = 1.0,
+            position: Any = None,
+            cast_shadow: bool = False,
+        ) -> dict:
+            return _scene_call(
+                scene.add_light, kind, name=name, color=color,
+                intensity=intensity, position=position, cast_shadow=cast_shadow,
+            )
+
+        def update_light(
+            id: int,
+            name: str | None = None,
+            color: str | None = None,
+            intensity: float | None = None,
+            position: Any = None,
+            cast_shadow: bool | None = None,
+        ) -> dict:
+            return _scene_call(
+                scene.update_light, id, name=name, color=color,
+                intensity=intensity, position=position, cast_shadow=cast_shadow,
+            )
+
+        def delete_light(id: int) -> dict:
+            return _scene_call(scene.delete_light, id)
+
         scene_tools = [
             ("get_scene_objects", "Liste les objets de la scène 3D partagée (id, nom, type, position, rotation, échelle, taille, matériau).", "name_contains?: str", get_scene_objects),
             ("get_object_properties", "Donne les propriétés complètes d'un objet 3D (par nom ou id, sinon sélection).", "name?: str, id?: int", get_object_properties),
             ("select_object", "Sélectionne un objet 3D par nom/id (ou clear=true pour désélectionner).", "name?: str, id?: int, clear?: bool", select_object),
             ("create_primitive", "Crée une primitive 3D (box, sphere, cylinder, cone, plane, torus) dans la scène partagée.", "kind: str = box, name?, color?, position?: [x,y,z], rotation?: [rx,ry,rz] degrés, scale?: [sx,sy,sz], size?: [lx,ly,lz], material?: dict, parent?: str, note?: str", create_primitive),
-            ("create_procedural_model", "Assemble un modèle procédural (robot, maison, piscine, chaise, table, arbre) à partir de primitives.", "template: str, name?, position?, rotation?, scale?, color?, scale_factor?: number", create_procedural_model),
-            ("generate_3d_model", "Crée un modèle 3D procédural à partir d'une description (ou via adaptateur externe si configuré). Ne prétend pas être une IA générative 3D si l'adaptateur est absent.", "prompt: str, name?, position?, rotation?, scale?, color?, use_adapter?: bool", create_3d_object_from_prompt),
+            ("create_procedural_model", "Assemble un modèle détaillé (robot, maison, village de six maisons, foret, montagne alpine enneigée, falaise, riviere, feu_de_camp, piscine, chaise, table ou arbre). Privilégie toujours le template adapté.", "template: str, name?, position?, rotation?, scale?, color?, scale_factor?: number", create_procedural_model),
+            ("generate_3d_model", "Crée un modèle 3D depuis une description. Templates rapides (village, foret, montagne, falaise, riviere, feu_de_camp, maison, arbre, robot) ou génération 3D libre via ComfyUI + TRELLIS.2 si actif (pour un objet libre hors template, passe prompt en anglais descriptif, ex. 'medieval stone castle with towers').", "prompt: str, name?, position?, rotation?, scale?, color?, use_adapter?: bool", create_3d_object_from_prompt),
             ("generate_3d_from_image", "Reconstruction estimée en relief 2.5D (image base64) : uniquement les pixels visibles, pas de faces cachées.", "image_base64: str, prompt?: str, name?, position?, cols?: int, rows?: int", generate_3d_from_image),
             ("import_3d_model", "Déclare un modèle GLB/GLTF/OBJ importé dans la scène (URL servie localement).", "name: str, model_url: str, position?, rotation?, scale?, color?", import_3d_model),
             ("delete_object", "Supprime un objet 3D (et ses enfants pour un groupe) ; sans nom/id cible la sélection.", "name?: str, id?: int", delete_object),
@@ -1137,6 +1183,11 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
             ("save_scene", "Sauvegarde la scène 3D active dans la bibliothèque locale.", "name?: str", save_scene),
             ("load_scene", "Charge une scène 3D sauvegardée par son nom.", "name: str", load_scene),
             ("list_scenes", "Liste les scènes 3D sauvegardées localement.", "", list_scenes),
+            ("set_animation", "Anime un ou plusieurs objets 3D : kind=none|rotate|bob|pulse, speed (rad/s), amplitude, axis=x|y|z.", "name?, id?, kind?: none|rotate|bob|pulse, speed?: number, amplitude?: number, axis?: x|y|z, objects?", set_animation),
+            ("list_lights", "Liste les lumières de la scène 3D (id, nom, type, couleur, intensité, position, ombres).", "", list_lights),
+            ("add_light", "Ajoute une lumière 3D (ambient, directional, point, spot).", "kind?: ambient|directional|point|spot, name?, color?, intensity?: number, position?: [x,y,z], cast_shadow?: bool", add_light),
+            ("update_light", "Modifie une lumière 3D existante par id.", "id: int, name?, color?, intensity?: number, position?: [x,y,z], cast_shadow?: bool", update_light),
+            ("delete_light", "Supprime une lumière 3D par id.", "id: int", delete_light),
         ]
         for tname, tdesc, tparams, tfn in scene_tools:
             reg.register(tname, tdesc, tparams, tfn)

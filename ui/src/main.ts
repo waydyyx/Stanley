@@ -578,7 +578,7 @@ function applySnapshot(s: Snapshot): void {
 
   // Pointeur main pour manipulation 3D (scène active uniquement)
   if (currentPage === "scene" && scene3dMod) {
-    scene3dMod.handleHands((s as any).hands ?? []);
+    scene3dMod.handleHands((s as any).hands ?? [], { enter: s.pinch_enter, exit: s.pinch_exit });
     cursor.classList.toggle("pinching", !!s.pinch_active);
   } else {
     cursor.classList.remove("pinching");
@@ -1503,6 +1503,14 @@ function bindScene3DToolbar() {
       } catch (e) { toast("Échec changement de mode", "warn"); }
     });
   }
+  document.querySelectorAll<HTMLElement>(".transform-btn[data-transform-mode]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const mode = button.dataset.transformMode;
+      if (mode === "translate" || mode === "rotate" || mode === "scale") scene3dMod?.setTransformMode(mode);
+    });
+  });
+  el("btn-scene-frame")?.addEventListener("click", () => scene3dMod?.frameSelection());
+  el("btn-scene-view-reset")?.addEventListener("click", () => scene3dMod?.resetView());
   const primBtns = document.querySelectorAll<HTMLElement>(".prim-btn");
   for (const b of primBtns) {
     b.addEventListener("click", async () => {
@@ -1606,6 +1614,32 @@ function stopAnchorPoll() {
 // ---------------------------------------------------------------------------
 // Démarrage
 // ---------------------------------------------------------------------------
+function bindWelcomeScreen(): void {
+  const screen = document.getElementById("welcome-screen");
+  if (!screen) return;
+
+  let leaving = false;
+  const enter = (): void => {
+    if (leaving) return;
+    leaving = true;
+    screen.classList.add("is-leaving");
+    screen.setAttribute("aria-hidden", "true");
+    if (screen instanceof HTMLButtonElement) screen.blur();
+    window.setTimeout(() => { screen.hidden = true; }, 560);
+  };
+
+  screen.addEventListener("click", enter);
+  window.addEventListener("keydown", (event: KeyboardEvent) => {
+    if (leaving || screen.hidden) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      enter();
+    }
+  }, { capture: true });
+}
+
+bindWelcomeScreen();
 backgroundHandle = initBackground(el<HTMLCanvasElement>("bg"));
 backgroundHandle.setTheme(document.documentElement.dataset.theme || "dark");
 (window as any).bg = backgroundHandle;

@@ -124,7 +124,7 @@ class AppRuntime:
         # Scène 3D partagée (LAB / AR CAM / AR SCREEN)
         self.scene = SceneStore(event_cb=self.bus.publish)
         self.scene_library = SceneLibrary(self.scene, DATA_DIR / "scenes")
-        self.generator = GenerationService(self.scene)
+        self.generator = GenerationService(self.scene, models_dir=self._models3d_dir)
         self.anchor_tracker = AnchorTracker(
             marker_size_m=self.settings.scene3d.marker_size_m,
             dictionary=self.settings.scene3d.marker_dict,
@@ -202,6 +202,7 @@ class AppRuntime:
             self.menu,
             logger=self.logger,
             vision_active=self.vision_active,
+            camera=self.camera_ptz,
             agent=self.agent,
             activity_hook=self._note_activity,
             gaze=self.gaze,
@@ -899,7 +900,7 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
 
     @app.patch("/api/scene3d/objects/{obj_id}")
     def api_scene3d_update(obj_id: int, payload: dict) -> JSONResponse:
-        allowed = {"name", "position", "rotation", "scale", "size", "material", "color", "note", "parent_id", "update_parent"}
+        allowed = {"name", "position", "rotation", "scale", "size", "material", "color", "animation", "note", "parent_id", "update_parent"}
         kwargs = {k: v for k, v in payload.items() if k in allowed}
         try:
             result = runtime.scene.update_object(obj_id, **kwargs)
@@ -1090,6 +1091,39 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
             return {**runtime.anchor_tracker.state(), "present": False, "status": "searching"}
         obs = runtime.anchor_tracker.detect(frame)
         return {**obs.to_dict(), "dictionary": settings.marker_dict, "marker_size_m": settings.marker_size_m, "method": "aruco_solvePnP_approx"}
+
+    @app.post("/api/scene3d/lights")
+    def api_scene3d_light_add(payload: dict) -> JSONResponse:
+        try:
+            result = runtime.scene.add_light(
+                str(payload.get("kind", "point")),
+                name=payload.get("name"),
+                color=str(payload.get("color", "#ffffff")),
+                intensity=float(payload.get("intensity", 1.0) if payload.get("intensity") is not None else 1.0),
+                position=payload.get("position"),
+                cast_shadow=bool(payload.get("cast_shadow", False)),
+            )
+        except (Scene3DError, ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return JSONResponse(result)
+
+    @app.patch("/api/scene3d/lights/{light_id}")
+    def api_scene3d_light_update(light_id: int, payload: dict) -> JSONResponse:
+        allowed = {"name", "color", "intensity", "position", "cast_shadow"}
+        kwargs = {k: v for k, v in payload.items() if k in allowed}
+        try:
+            result = runtime.scene.update_light(light_id, **kwargs)
+        except (Scene3DError, ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
+        return JSONResponse(result)
+
+    @app.delete("/api/scene3d/lights/{light_id}")
+    def api_scene3d_light_delete(light_id: int) -> JSONResponse:
+        try:
+            result = runtime.scene.delete_light(light_id)
+        except Scene3DError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        return JSONResponse(result)
 
     @app.post("/api/voice/stop")
     def api_voice_stop() -> dict:
