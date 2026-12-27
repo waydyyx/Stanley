@@ -233,6 +233,8 @@ def test_comfy_trellis_graph_et_client_simule(tmp_path, monkeypatch):
     fake_glb = b"glTF\x02\x00\x00\x00" + b"\x00" * 16
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"system": {}})
         if request.url.path == "/prompt":
             return httpx.Response(200, json={"prompt_id": "p1"})
         if request.url.path == "/history/p1":
@@ -288,3 +290,63 @@ def test_unload_ollama_vram_envoie_keep_alive_zero(tmp_path, monkeypatch):
 
     assert ("/api/ps", None) in calls
     assert ("/api/generate", {"model": "qwen3.5:9b", "keep_alive": 0}) in calls
+
+
+def test_comfy_autostart_demarre_et_arrete_proprement(tmp_path, monkeypatch):
+    import httpx
+    import subprocess
+
+    from stanley.scene3d import generation as gen_mod
+
+    state = {"stats_calls": 0, "started": False, "terminated": False}
+    popen_calls: list[tuple[list[str], str]] = []
+
+    class FakeProc:
+        def poll(self):
+            return None if not state["terminated"] else 0
+
+        def terminate(self):
+            state["terminated"] = True
+
+        def wait(self, timeout=3.0):
+            return 0
+
+        def kill(self):
+            state["terminated"] = True
+
+    def fake_discover(port: int, host: str = "127.0.0.1"):
+        return (
+            ["python.exe", "-s", "main.py", "--listen", host, "--port", str(port), "--extra-model-paths-config", "cfg.yaml"],
+            tmp_path,
+        )
+
+    def fake_popen(cmd, cwd=None, stdout=None, stderr=None, creationflags=0):
+        popen_calls.append((list(cmd), str(cwd)))
+        state["started"] = True
+        return FakeProc()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/system_stats":
+            state["stats_calls"] += 1
+            if state["started"]:
+                return httpx.Response(200, json={"system": {}})
+            return httpx.Response(503)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(gen_mod, "_discover_comfy_launch", fake_discover)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.setenv("STANLEY_COMFY_URL", "http://127.0.0.1:8188")
+    monkeypatch.setenv("STANLEY_COMFY_AUTOSTART", "1")
+
+    backend = gen_mod.AdapterBackend(models_dir=tmp_path)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert backend._ensure_comfy_running(client, timeout_s=5.0) is True
+
+    assert len(popen_calls) == 1
+    cmd = popen_calls[0][0]
+    assert "--port" in cmd and "8188" in cmd
+    assert "--extra-model-paths-config" in cmd
+
+    backend.stop_comfy()
+    assert state["terminated"] is True

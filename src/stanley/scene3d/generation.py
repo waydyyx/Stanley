@@ -15,6 +15,7 @@ Honnêteté technique :
 
 from __future__ import annotations
 
+import atexit
 import base64
 import io
 import json
@@ -40,6 +41,28 @@ from .store import COLOR_NAMES, PRIMITIVES, Scene3DError, SceneStore, _norm
 def _safe_glb_name(hint: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", (hint or "model").strip()).strip("_")[:48] or "model"
     return f"{slug}_{int(time.time() * 1000)}.glb"
+
+
+def _discover_comfy_launch(port: int, host: str = "127.0.0.1") -> tuple[list[str], Path] | None:
+    """Détecte l'installation ComfyUI Desktop et construit la commande headless."""
+    configured = os.environ.get("STANLEY_COMFY_DIR", "").strip()
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    root = Path(configured) if configured else (local_app / "Comfy-Desktop" / "ComfyUI-Installs" / "ComfyUI")
+    py = root / "ComfyUI" / ".venv" / "Scripts" / "python.exe"
+    main_py = root / "ComfyUI" / "main.py"
+    if not py.is_file() or not main_py.is_file():
+        return None
+    cmd = [str(py), "-s", str(main_py), "--listen", host, "--port", str(port)]
+    appdata = Path(os.environ.get("APPDATA", ""))
+    yaml_dir = appdata / "Comfy Desktop" / "instance-model-paths"
+    if yaml_dir.is_dir():
+        yamls = sorted(yaml_dir.glob("*.yaml"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if yamls:
+            cmd.extend(["--extra-model-paths-config", str(yamls[0])])
+    shared = local_app / "Comfy-Desktop" / "ComfyUI-Shared"
+    if shared.is_dir():
+        cmd.extend(["--input-directory", str(shared / "input"), "--output-directory", str(shared / "output")])
+    return cmd, root
 
 
 def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None = None, seed: int | None = None) -> dict[str, Any]:
@@ -316,6 +339,82 @@ class AdapterBackend(GenerationBackend):
         self.url = os.environ.get("STANLEY_3D_GEN_URL", "").strip()
         self.comfy_url = os.environ.get("STANLEY_COMFY_URL", "").strip().rstrip("/")
         self.models_dir = Path(models_dir) if models_dir is not None else (DATA_DIR / "models3d")
+        self._comfy_proc: subprocess.Popen[Any] | None = None
+        self._comfy_log: Any = None
+        self._comfy_lock = threading.Lock()
+        self._autostart = os.environ.get("STANLEY_COMFY_AUTOSTART", "1").strip().lower() not in ("0", "false", "off", "no")
+        atexit.register(self.stop_comfy)
+
+    def stop_comfy(self) -> None:
+        """Arrête proprement le ComfyUI headless lancé par Stanley (si actif)."""
+        with self._comfy_lock:
+            proc = self._comfy_proc
+            self._comfy_proc = None
+            log_fh = self._comfy_log
+            self._comfy_log = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _comfy_is_up(self, client: Any) -> bool:
+        try:
+            r = client.get(f"{self.comfy_url}/system_stats", timeout=2.0)
+            return r.status_code == 200
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _ensure_comfy_running(self, client: Any, *, timeout_s: float = 60.0) -> bool:
+        if self._comfy_is_up(client):
+            return True
+        if not self._autostart:
+            return False
+        parsed = urlparse(self.comfy_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8188
+        with self._comfy_lock:
+            if self._comfy_is_up(client):
+                return True
+            proc = self._comfy_proc
+            if proc is None or proc.poll() is not None:
+                found = _discover_comfy_launch(port, host)
+                if found is None:
+                    return False
+                cmd, cwd = found
+                log_path = DATA_DIR / "logs" / "comfyui_autostart.log"
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_fh = open(log_path, "ab")
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(cwd),
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except Exception:  # noqa: BLE001
+                    log_fh.close()
+                    return False
+                self._comfy_proc = proc
+                self._comfy_log = log_fh
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return False
+            if self._comfy_is_up(client):
+                return True
+            time.sleep(1.0)
+        return False
 
     def available(self) -> bool:
         return bool(self.cmd or self.url or self.comfy_url)
@@ -458,6 +557,13 @@ class AdapterBackend(GenerationBackend):
             return GeneratedModel(ok=False, method=self.name, error="comfy_url_non_locale")
         try:
             with httpx.Client(timeout=30.0) as client:
+                if not self._ensure_comfy_running(client):
+                    return GeneratedModel(
+                        ok=False,
+                        method=self.name,
+                        error="comfy_indisponible",
+                        note="ComfyUI ne répond pas et n'a pas pu démarrer automatiquement.",
+                    )
                 uploaded_name: str | None = None
                 if png_bytes is not None:
                     up = client.post(
