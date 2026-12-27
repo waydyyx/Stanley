@@ -109,28 +109,13 @@ def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None =
             "27": {
                 "class_type": "KSampler",
                 "inputs": {
-                    "model": ["26", 0], "seed": s + 1, "steps": 20, "cfg": 7.5, "sampler_name": "euler",
+                    "model": ["26", 0], "seed": s + 1, "steps": 12, "cfg": 7.5, "sampler_name": "euler",
                     "scheduler": "normal", "positive": ["24", 0], "negative": ["24", 1],
                     "latent_image": ["24", 2], "denoise": 1.0,
                 },
             },
-            "28": {
-                "class_type": "Trellis2UpsampleStage",
-                "inputs": {
-                    "positive": ["24", 0], "negative": ["24", 1], "shape_latent": ["27", 0],
-                    "vae": ["16", 0], "target_resolution": 1024,
-                },
-            },
-            "29": {
-                "class_type": "KSampler",
-                "inputs": {
-                    "model": ["26", 0], "seed": s + 2, "steps": 12, "cfg": 7.5, "sampler_name": "euler",
-                    "scheduler": "simple", "positive": ["28", 0], "negative": ["28", 1],
-                    "latent_image": ["28", 2], "denoise": 1.0,
-                },
-            },
-            "30": {"class_type": "VaeDecodeShapeTrellis", "inputs": {"samples": ["29", 0], "vae": ["16", 0]}},
-            "31": {"class_type": "Trellis2TextureStage", "inputs": {"positive": ["28", 0], "negative": ["28", 1], "shape_latent": ["29", 0]}},
+            "30": {"class_type": "VaeDecodeShapeTrellis", "inputs": {"samples": ["27", 0], "vae": ["16", 0]}},
+            "31": {"class_type": "Trellis2TextureStage", "inputs": {"positive": ["24", 0], "negative": ["24", 1], "shape_latent": ["27", 0]}},
             "32": {
                 "class_type": "KSampler",
                 "inputs": {
@@ -140,7 +125,7 @@ def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None =
                 },
             },
             "33": {"class_type": "VaeDecodeTextureTrellis", "inputs": {"samples": ["32", 0], "vae": ["17", 0], "shape_subdivides": ["30", 1]}},
-            "34": {"class_type": "DecimateMesh", "inputs": {"mesh": ["30", 0], "target_face_count": 80000, "placement_mode": {"placement_mode": "midpoint"}}},
+            "34": {"class_type": "DecimateMesh", "inputs": {"mesh": ["30", 0], "target_face_count": 50000, "placement_mode": "midpoint"}},
             "35": {"class_type": "MeshSmoothNormals", "inputs": {"mesh": ["34", 0], "crease_angle": 180.0}},
             "36": {"class_type": "UnwrapMesh", "inputs": {"mesh": ["35", 0], "segmenter": "pec", "resolution": 1024, "padding": 1, "weld_distance": 0.0002}},
             "37": {"class_type": "BakeTextureFromVoxel", "inputs": {"mesh": ["36", 0], "voxel_colors": ["33", 0], "reference_mesh": ["30", 0], "texture_size": 1024}},
