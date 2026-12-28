@@ -177,6 +177,10 @@ _RE_SCENE_COLOR = re.compile(
     re.I,
 )
 _RE_SCENE_MODE = re.compile(r"^\s*(?:passe|mets|mode)\s+(?:en\s+)?mode\s+(lab|ar\s*cam[ée]ra|ar\s*cam|ar\s*[ée]cran|ar\s*screen)\b", re.I)
+_RE_SELF_IMPROVE = re.compile(
+    r"^\s*(?:auto[- ]?am[ée]liore[- ]?toi|am[ée]liore\s+ton\s+code|modifie\s+ton\s+(?:code|interface|application))\s*[:,-]?\s*(.+)$",
+    re.I | re.S,
+)
 
 
 @dataclass
@@ -220,6 +224,7 @@ class Assistant:
         blender=None,
         consent=None,
         generator=None,
+        self_improve=None,
         settings_provider=None,
     ) -> None:
         self.store = store
@@ -249,6 +254,7 @@ class Assistant:
         self._blender = blender
         self._consent = consent
         self._generator = generator
+        self._self_improve = self_improve
         self._settings_provider = settings_provider
 
     def _notify_activity(self) -> None:
@@ -326,6 +332,35 @@ class Assistant:
         if turn_reply is not None:
             return self._publish(text, turn_reply, source)
 
+        # Auto-amélioration encadrée : génère une proposition testée (jamais appliquée sans clic).
+        m_self = _RE_SELF_IMPROVE.match(text)
+        if m_self and self._self_improve is not None:
+            goal = m_self.group(1).strip()
+            try:
+                prop = await self._self_improve.propose(goal)
+                self.bus.publish({"type": "self_improve_updated", "proposal_id": prop.get("id")})
+                if prop.get("status") == "ready":
+                    reply = AssistantReply(
+                        f"Proposition {prop['id']} prête et validée. Ouvre 04 Évolution pour vérifier le diff et cliquer sur Appliquer.",
+                        source="local",
+                        action="self_improve_proposed",
+                        data={"proposal_id": prop["id"], "status": prop["status"]},
+                    )
+                else:
+                    reply = AssistantReply(
+                        f"Proposition {prop['id']} générée, mais les tests ont échoué. Ouvre 04 Évolution pour voir le journal.",
+                        source="local",
+                        action="self_improve_proposed",
+                        data={"proposal_id": prop["id"], "status": prop.get("status")},
+                    )
+            except Exception as exc:  # noqa: BLE001
+                reply = AssistantReply(
+                    f"Impossible de préparer cette amélioration ({exc}).",
+                    source="local",
+                    action="self_improve_error",
+                )
+            return self._publish(text, reply, source)
+
         # Regarde-moi : recherche visuelle + centrage caméra (thread séparé pour
         # ne pas bloquer la boucle asyncio pendant les mouvements PTZ).
         if _RE_LOOK_AT_ME.search(text):
@@ -375,6 +410,7 @@ class Assistant:
             _RE_CAMERA_TURN_MAX,
             _RE_CAMERA_TURN_ANGLE,
             _RE_LOOK_AT_ME,
+            _RE_SELF_IMPROVE,
             _RE_YES,
             _RE_NO,
             _RE_VOIR,

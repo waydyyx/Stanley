@@ -6,6 +6,7 @@ import { createSettings, formatSettingsError } from "./settings";
 import { createAssistant } from "./assistant";
 import { createHologram, type HologramController } from "./hologram";
 import { createScenePanels } from "./panels";
+import { createEvolve, type EvolveController } from "./evolve";
 
 // ---------------------------------------------------------------------------
 // Types des messages serveur
@@ -249,6 +250,7 @@ let scene3dMod: any = null;
 let settingsMod: any = null;
 let assistantMod: any = null;
 let holoMod: HologramController | null = null;
+let evolveMod: EvolveController | null = null;
 
 // ---------------------------------------------------------------------------
 // Construction du menu & des doigts
@@ -416,6 +418,13 @@ function showPage(id: string): void {
     });
     assistantMod.init();
     assistantMod.refreshHistory();
+  }
+  if (id === "evolve") {
+    if (!evolveMod) {
+      evolveMod = createEvolve(el("evolve-root"), { toast });
+      evolveMod.init();
+    }
+    void evolveMod.refresh();
   }
 }
 
@@ -1178,6 +1187,9 @@ function handleMessage(msg: ServerMessage): void {
     case "notes_updated":
       if (notesMod) notesMod.refresh?.();
       break;
+    case "self_improve_updated":
+      if (evolveMod && currentPage === "evolve") void evolveMod.refresh();
+      break;
     case "scene3d_updated":
       if (scene3dMod) scene3dMod.updateState(msg as any);
       if (currentPage === "scene") {
@@ -1483,6 +1495,7 @@ document.querySelectorAll<HTMLButtonElement>(".primary-nav-link").forEach((link)
 el("btn-back-assistant").addEventListener("click", hidePage);
 el("btn-back-notes").addEventListener("click", hidePage);
 el("btn-back-scene").addEventListener("click", hidePage);
+el("btn-back-evolve")?.addEventListener("click", hidePage);
 document.getElementById("btn-back-settings")?.addEventListener("click", hidePage);
 
 // ---------------------------------------------------------------------------

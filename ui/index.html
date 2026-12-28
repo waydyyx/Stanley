@@ -54,6 +54,9 @@
           <button type="button" class="primary-nav-link" data-page="scene" aria-controls="page-scene">
             <span class="nav-index">03</span><span>Scène 3D</span>
           </button>
+          <button type="button" class="primary-nav-link" data-page="evolve" aria-controls="page-evolve">
+            <span class="nav-index">04</span><span>Évolution</span>
+          </button>
         </nav>
         <div id="holo-hud" class="holo-hud" aria-hidden="true" data-state="off">
           <canvas id="holo-hud-canvas"></canvas>
@@ -117,6 +120,9 @@
             </button>
             <button type="button" class="primary-nav-link stage-route" data-page="scene" aria-controls="page-scene">
               <span class="stage-route-index">03</span><span class="stage-route-copy"><strong>Scène 3D</strong><small>OBJETS · ESPACE</small></span>
+            </button>
+            <button type="button" class="primary-nav-link stage-route" data-page="evolve" aria-controls="page-evolve">
+              <span class="stage-route-index">04</span><span class="stage-route-copy"><strong>Évolution</strong><small>CODE · ROLLBACK</small></span>
             </button>
           </nav>
 
@@ -324,6 +330,13 @@
                   <div id="scene-drawer-backdrop" class="scene-drawer-backdrop" hidden></div>
                 </div>
               </div>
+            </section>
+
+            <!-- ============ ÉVOLUTION (AUTO-AMÉLIORATION) ============ -->
+            <section id="page-evolve" class="page hidden">
+              <button class="page-back" id="btn-back-evolve">← Retour</button>
+              <div class="page-title">Auto-amélioration encadrée</div>
+              <div id="evolve-root" class="evolve-page"></div>
             </section>
 
           </div>

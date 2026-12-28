@@ -32,6 +32,7 @@ from .bus import bus as default_bus
 from .config import (
     DATA_DIR,
     DB_PATH,
+    ROOT_DIR,
     UI_DIST_DIR,
     Settings,
     apply_ai_settings,
@@ -57,6 +58,7 @@ from .screen.observer import ScreenObservationError, ScreenObserver
 from .security.consent import ConsentManager
 from .security.credentials import CredentialVault
 from .security.journal import ActionJournal
+from .self_improve import SelfImproveEngine, SelfImproveError, request_restart
 from .services.briefing import BriefingService
 from .services.email_service import EmailError, EmailService, GoogleOAuth
 from .services.files_service import FilesError, FilesService
@@ -159,6 +161,13 @@ class AppRuntime:
         self.pc = PCControlService(lambda: self.settings, self.journal)
         self.voice_id = VoiceIdentityService(DATA_DIR / "voice_id.db", lambda: self.settings, self.consent, self.journal)
         self.blender = BlenderBridgeClient(lambda: self.settings, self.vault, self.journal)
+        self.self_improve = SelfImproveEngine(
+            ROOT_DIR,
+            DATA_DIR / "self_improve",
+            llm_chat=chat_with_fallback,
+            journal=self.journal,
+            settings_provider=lambda: self.settings,
+        )
         self.vision_active = VisionActive(
             bus=self.bus,
             logger=self.logger,
@@ -220,6 +229,7 @@ class AppRuntime:
             blender=self.blender,
             consent=self.consent,
             generator=self.generator,
+            self_improve=self.self_improve,
             settings_provider=lambda: self.settings,
         )
         self.voice = VoiceService(self.settings_provider, self.bus, self.store, self.assistant, logger=self.logger)
@@ -1713,6 +1723,90 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
             return _err(BlenderBridgeError("operation_blender_non_autorisee"))
         except Exception as exc:  # noqa: BLE001
             return _err(exc)
+
+    # --------------------------------------------------- phase 2 : auto-amélioration
+    @app.get("/api/self-improve/status")
+    async def api_self_improve_status() -> JSONResponse:
+        return JSONResponse(await asyncio.to_thread(runtime.self_improve.status))
+
+    @app.get("/api/self-improve/proposals/{proposal_id}")
+    async def api_self_improve_proposal(proposal_id: str) -> JSONResponse:
+        try:
+            data = await asyncio.to_thread(runtime.self_improve.get_proposal, proposal_id)
+            return JSONResponse(data)
+        except SelfImproveError as exc:
+            code = 404 if str(exc).startswith("proposition_introuvable") else 400
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=code)
+
+    @app.post("/api/self-improve/tier")
+    def api_self_improve_tier(payload: dict) -> JSONResponse:
+        updates: dict = {}
+        if "enabled" in payload:
+            updates["enabled"] = bool(payload["enabled"])
+        if "tier" in payload:
+            tier = str(payload["tier"]).strip().lower()
+            if tier not in ("safe", "extended"):
+                return JSONResponse({"ok": False, "error": "niveau_invalide"}, status_code=400)
+            updates["tier"] = tier
+        if updates:
+            cur = runtime.settings.self_improve
+            runtime.settings = runtime.settings.model_copy(
+                update={"self_improve": cur.model_copy(update=updates)}
+            )
+            runtime.apply_settings(runtime.settings)
+            runtime.bus.publish({"type": "self_improve_updated"})
+        return JSONResponse({"ok": True, **runtime.self_improve.status()})
+
+    @app.post("/api/self-improve/propose")
+    async def api_self_improve_propose(payload: dict) -> JSONResponse:
+        prompt = str(payload.get("prompt", "")).strip()
+        raw_targets = payload.get("target_files")
+        target_files = [str(x).strip() for x in raw_targets if str(x).strip()] if isinstance(raw_targets, list) else None
+        tier = payload.get("tier")
+        tier_str = str(tier).strip().lower() if tier else None
+        try:
+            prop = await runtime.self_improve.propose(prompt, target_files=target_files, tier=tier_str)
+            runtime.bus.publish({"type": "self_improve_updated", "proposal_id": prop["id"]})
+            return JSONResponse({"ok": True, "proposal": prop})
+        except SelfImproveError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/self-improve/apply/{proposal_id}")
+    async def api_self_improve_apply(proposal_id: str, payload: dict | None = None) -> JSONResponse:
+        confirmed = bool((payload or {}).get("confirm"))
+        try:
+            prop = await asyncio.to_thread(runtime.self_improve.apply, proposal_id, confirmed=confirmed)
+            runtime.bus.publish({"type": "self_improve_updated", "proposal_id": proposal_id})
+            return JSONResponse({"ok": True, "proposal": prop})
+        except SelfImproveError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/self-improve/rollback")
+    async def api_self_improve_rollback(payload: dict | None = None) -> JSONResponse:
+        proposal_id = (payload or {}).get("proposal_id")
+        try:
+            prop = await asyncio.to_thread(
+                runtime.self_improve.rollback,
+                str(proposal_id).strip() if proposal_id else None,
+            )
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "proposal": prop})
+        except SelfImproveError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/self-improve/discard/{proposal_id}")
+    async def api_self_improve_discard(proposal_id: str) -> JSONResponse:
+        try:
+            prop = await asyncio.to_thread(runtime.self_improve.discard, proposal_id)
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "proposal": prop})
+        except SelfImproveError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/self-improve/restart")
+    async def api_self_improve_restart() -> JSONResponse:
+        asyncio.get_running_loop().call_later(0.4, request_restart)
+        return JSONResponse({"ok": True, "restarting": True})
 
     @app.get("/api/camera/preview.mjpeg")
     async def api_preview() -> Response:

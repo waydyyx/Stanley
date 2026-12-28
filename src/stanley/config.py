@@ -318,6 +318,13 @@ class BlenderSettings(BaseModel):
     export_subdir: str = "exports"
 
 
+class SelfImproveSettings(BaseModel):
+    """Auto-amélioration encadrée (worktree isolé, allowlist/denylist, rollback)."""
+
+    enabled: bool = True
+    tier: Literal["safe", "extended"] = "safe"
+
+
 class Settings(BaseModel):
     # Version des préférences pour les migrations ponctuelles (B4 notamment).
     prefs_version: int = 2
@@ -340,6 +347,7 @@ class Settings(BaseModel):
     pc: PCSettings = Field(default_factory=PCSettings)
     voice_id: VoiceIDSettings = Field(default_factory=VoiceIDSettings)
     blender: BlenderSettings = Field(default_factory=BlenderSettings)
+    self_improve: SelfImproveSettings = Field(default_factory=SelfImproveSettings)
 
 
 _lock = threading.Lock()

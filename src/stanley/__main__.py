@@ -11,6 +11,8 @@ import urllib.request
 
 import uvicorn
 
+from .config import DATA_DIR
+from .self_improve import clear_pending_boot, clear_restart_request, is_restart_requested
 from .server import AppRuntime, create_app
 
 
@@ -33,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
 
+    clear_restart_request()
+
     # Port déjà pris ? On le signale proprement.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         if probe.connect_ex((args.host, args.port)) == 0:
@@ -54,7 +58,25 @@ def main(argv: list[str] | None = None) -> int:
         server.should_exit = True
         thread.join(timeout=5)
         return 2
+    clear_pending_boot(DATA_DIR / "self_improve")
     print(f"Stanley est prêt : {url}")
+
+    def _watch_restart() -> None:
+        while not is_restart_requested() and thread.is_alive():
+            time.sleep(0.25)
+        if not is_restart_requested():
+            return
+        server.should_exit = True
+        if not args.no_window:
+            try:
+                import webview
+
+                for win in list(webview.windows):
+                    win.destroy()
+            except Exception:
+                pass
+
+    threading.Thread(target=_watch_restart, name="stanley-restart-watch", daemon=True).start()
 
     try:
         if args.no_window:
@@ -84,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         server.should_exit = True
         thread.join(timeout=5)
-    return 0
+    return 42 if is_restart_requested() else 0
 
 
 if __name__ == "__main__":
