@@ -13,6 +13,7 @@ if "%EXITCODE%"=="42" (
   timeout /t 1 /nobreak >nul
   goto stanley_loop
 )
+if "%EXITCODE%"=="10" exit /b 10
 if not "%EXITCODE%"=="0" (
   if exist "data\self_improve\pending_boot.json" (
     echo [Stanley] Crash au demarrage apres auto-modification. Rollback automatique...

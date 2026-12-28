@@ -78,10 +78,64 @@ def test_policy_allowlist_denylist_and_secrets():
     # Niveau extended
     assert validate_rel_path("src/stanley/brain/assistant.py", tier="extended")[0] is True
     assert validate_rel_path("src/stanley/services/weather.py", tier="extended")[0] is True
+    assert validate_rel_path("src/stanley/audio/stt.py", tier="extended")[0] is False
+
+    # Niveau full (audio, vision, agent, skills, learning, web_studio autorisés ; denylist toujours bloquée)
+    for allowed in (
+        "src/stanley/audio/stt.py",
+        "src/stanley/vision/gestures.py",
+        "src/stanley/agent/tools.py",
+        "src/stanley/skills/store.py",
+        "src/stanley/learning/engine.py",
+        "src/stanley/web_studio/studio.py",
+    ):
+        assert validate_rel_path(allowed, tier="full")[0] is True
+    for still_blocked in (
+        ".env",
+        "src/stanley/security/consent.py",
+        "src/stanley/self_improve/engine.py",
+        "src/stanley/config.py",
+        "src/stanley/__main__.py",
+        "stanley.cmd",
+    ):
+        assert validate_rel_path(still_blocked, tier="full")[0] is False
 
     # Détection de secrets
     assert contains_secret("token = 'gsk_1234567890abcdefghijklmnop'") is True
     assert contains_secret("color: #ffaa00;") is False
+
+
+def test_engine_record_failure_and_propose_fix(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    storage = tmp_path / "storage"
+
+    async def fix_llm(messages, **kwargs):
+        return _FakeReply(
+            json.dumps(
+                {
+                    "summary": "Corrige accent CSS",
+                    "edits": [
+                        {
+                            "path": "ui/src/style.css",
+                            "search": "--accent: #79cbdc;",
+                            "replace": "--accent: #a7c7ae;",
+                        }
+                    ],
+                }
+            )
+        )
+
+    engine = SelfImproveEngine(
+        repo,
+        storage,
+        llm_chat=fix_llm,
+        verify_runner=lambda wt, files: (True, "ok"),
+    )
+    err = engine.record_failure("ui", "Mauvais contraste", user_text="corrige couleur", hint_file="ui/src/style.css")
+    assert engine.recent_failures()[0]["id"] == err["id"]
+    prop = asyncio.run(engine.propose_fix_last_failure(err["id"]))
+    assert prop["status"] == "ready"
+    assert "Mauvais contraste" in prop["prompt"]
 
 
 def test_engine_propose_apply_rollback_lifecycle(tmp_path: Path):
@@ -198,28 +252,43 @@ def test_engine_blocks_failed_checks_and_denylist(tmp_path: Path):
         asyncio.run(engine_deny.propose("Désactive le consentement"))
 
 
-def test_watchdog_rollback_resets_head(tmp_path: Path):
+def test_watchdog_rollback_reverts_bad_commit_without_wiping_untracked(tmp_path: Path):
     repo = _init_repo(tmp_path)
     storage = tmp_path / "storage"
     proposals_dir = storage / "proposals"
     proposals_dir.mkdir(parents=True)
 
+    css_file = repo / "ui" / "src" / "style.css"
+    orig_css = css_file.read_text(encoding="utf-8")
     base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
-    (repo / "ui" / "src" / "style.css").write_text(":root { --accent: #ff0000; }\n", encoding="utf-8")
+    css_file.write_text(":root { --accent: #ff0000; }\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "bad selfmod")
+    applied_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # Fichier local non commité ailleurs : ne doit PAS être détruit par le watchdog
+    notes_draft = repo / "draft_user.txt"
+    notes_draft.write_text("travail utilisateur précieux", encoding="utf-8")
 
     proposal_id = "20261227-120000-abc123"
     (proposals_dir / f"{proposal_id}.json").write_text(
         json.dumps({"id": proposal_id, "status": "applied"}), encoding="utf-8"
     )
     (storage / "pending_boot.json").write_text(
-        json.dumps({"proposal_id": proposal_id, "rollback_commit": base_sha}), encoding="utf-8"
+        json.dumps(
+            {
+                "proposal_id": proposal_id,
+                "applied_commit": applied_sha,
+                "rollback_commit": base_sha,
+            }
+        ),
+        encoding="utf-8",
     )
 
     watchdog = _load_watchdog()
     assert watchdog.run_watchdog(repo, storage) is True
-    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base_sha
+    assert css_file.read_text(encoding="utf-8") == orig_css
+    assert notes_draft.read_text(encoding="utf-8") == "travail utilisateur précieux"
     assert not (storage / "pending_boot.json").exists()
     prop_after = json.loads((proposals_dir / f"{proposal_id}.json").read_text(encoding="utf-8"))
     assert prop_after["status"] == "rolled_back"

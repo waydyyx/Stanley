@@ -4,6 +4,7 @@ export interface BackgroundHandle {
   setMenuOpen(open: boolean): void;
   setPinch(active: boolean): void;
   setTheme(theme: string): void;
+  setPaused(paused: boolean): void;
 }
 
 /** Décor 3D sobre : icosaèdre filaire + particules, réactif à l'état du menu. */
@@ -59,6 +60,7 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
 
   let menuOpen = false;
   let pinchActive = false;
+  let paused = false;
   let pinchEnergy = 0;
   let accentColor = 0xbab64a;
   let pulseColor = 0xd4d05f;
@@ -78,8 +80,8 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
   canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); canvas.style.display = "none"; });
   canvas.addEventListener("webglcontextrestored", () => { canvas.style.display = ""; });
   const animate = (now: number) => {
-    // 30 images/s maximum, rien quand la fenêtre est masquée.
-    if (document.hidden || now - last < 32) { requestAnimationFrame(animate); return; }
+    // 30 images/s maximum, rien quand la fenêtre est masquée ou qu'une page couvre la scène.
+    if (paused || document.hidden || now - last < 32) { requestAnimationFrame(animate); return; }
     const dt = Math.min((now - last) / 1000, 0.05);
     last = now;
 
@@ -109,6 +111,9 @@ export function initBackground(canvas: HTMLCanvasElement): BackgroundHandle {
     },
     setPinch(active: boolean) {
       pinchActive = active;
+    },
+    setPaused(value: boolean) {
+      paused = value;
     },
     setTheme(theme: string) {
       const bpsr = theme === "bpsr";

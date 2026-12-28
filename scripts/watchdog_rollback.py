@@ -12,6 +12,17 @@ _RE_SHA = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 _RE_PROPOSAL_ID = re.compile(r"^[A-Za-z0-9_-]{4,48}$")
 
 
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+
+
 def run_watchdog(repo_root: Path, storage_dir: Path) -> bool:
     pending_file = storage_dir / "pending_boot.json"
     if not pending_file.is_file():
@@ -23,19 +34,37 @@ def run_watchdog(repo_root: Path, storage_dir: Path) -> bool:
         return False
 
     rollback_commit = str(pending.get("rollback_commit", "")).strip()
+    applied_commit = str(pending.get("applied_commit", "")).strip()
     proposal_id = str(pending.get("proposal_id", "")).strip()
     if not _RE_SHA.match(rollback_commit):
         return False
 
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "reset", "--hard", rollback_commit],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
+    head_res = _git(repo_root, "rev-parse", "HEAD")
+    head = head_res.stdout.strip() if head_res.returncode == 0 else ""
+    if not head:
+        return False
+
+    # Si HEAD a déjà bougé ailleurs qu'au commit appliqué, ne jamais écraser le dépôt.
+    if applied_commit and _RE_SHA.match(applied_commit) and not head.lower().startswith(applied_commit.lower()):
+        try:
+            pending_file.unlink()
+        except OSError:
+            pass
+        return False
+
+    target_sha = applied_commit if (applied_commit and _RE_SHA.match(applied_commit)) else head
+    rev = _git(
+        repo_root,
+        "-c",
+        "user.name=Stanley",
+        "-c",
+        "user.email=stanley@local",
+        "revert",
+        "--no-edit",
+        target_sha,
     )
-    if res.returncode != 0:
+    if rev.returncode != 0:
+        _git(repo_root, "revert", "--abort")
         return False
 
     if _RE_PROPOSAL_ID.match(proposal_id):

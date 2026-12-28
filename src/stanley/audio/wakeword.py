@@ -47,6 +47,7 @@ _PARTIAL_WAKE = {"stan", "stanl", "stanle"}
 _VOSK_WAKE_GRAMMAR = [
     "stanley", "stanly", "stan lee", "standley", "stanley quelle heure",
     "salut stanley", "hey stanley", "stanley écoute", "stanley ecoute",
+    "[unk]",
 ]
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -57,27 +58,31 @@ def _normalize_ascii(text: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
-def _token_matches_wake(token: str) -> bool:
+def _token_matches_wake(token: str, *, allow_partial: bool = True) -> bool:
     if not token:
         return False
-    if token in _WAKE_WORDS or token in _PARTIAL_WAKE:
+    if token in _WAKE_WORDS:
         return True
-    if len(token) >= 5 and token.startswith(("stan", "sten")):
+    if allow_partial and token in _PARTIAL_WAKE:
+        return True
+    min_len = 5 if allow_partial else 6
+    min_ratio = 0.78 if allow_partial else 0.84
+    if len(token) >= min_len and token.startswith(("stan", "sten")):
         # Tolère les petites déformations phonétiques de Vosk (stangley, stantley…).
-        return SequenceMatcher(None, token, "stanley").ratio() >= 0.78
+        return SequenceMatcher(None, token, "stanley").ratio() >= min_ratio
     return False
 
 
-def text_contains_wake(text: str) -> bool:
+def text_contains_wake(text: str, *, allow_partial: bool = True) -> bool:
     """Retourne True si le texte reconnu contient une variante de « Stanley »."""
     tokens = _TOKEN_RE.findall(_normalize_ascii(text))
     for index, token in enumerate(tokens):
-        if _token_matches_wake(token):
+        if _token_matches_wake(token, allow_partial=allow_partial):
             return True
         # « stan ley », « stan lee », « s tanley » : mot coupé en deux tokens.
         if index + 1 < len(tokens):
             joined = token + tokens[index + 1]
-            if _token_matches_wake(joined):
+            if _token_matches_wake(joined, allow_partial=allow_partial):
                 return True
     return False
 
@@ -214,7 +219,7 @@ class WakeWordDetector:
                 text = ""
             # Le partiel précédent peut contenir le mot avant que le résultat final
             # ne soit vidé ou reformulé par Vosk.
-            found = text_contains_wake(text) or text_contains_wake(self._last_partial)
+            found = text_contains_wake(text, allow_partial=False) or text_contains_wake(self._last_partial, allow_partial=False)
             self.reset()
             return found
         try:
@@ -223,7 +228,7 @@ class WakeWordDetector:
             text = ""
         if text:
             self._last_partial = text
-        return text_contains_wake(text)
+        return text_contains_wake(text, allow_partial=False)
 
     def close(self) -> None:
         try:

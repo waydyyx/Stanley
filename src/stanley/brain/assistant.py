@@ -181,6 +181,31 @@ _RE_SELF_IMPROVE = re.compile(
     r"^\s*(?:auto[- ]?am[ée]liore[- ]?toi|am[ée]liore\s+ton\s+code|modifie\s+ton\s+(?:code|interface|application))\s*[:,-]?\s*(.+)$",
     re.I | re.S,
 )
+_RE_VOICE_FIX_LAST = re.compile(
+    r"^\s*(?:non\s*,?\s*)?(?:j['’]ai\s+dit|je\s+voulais\s+dire)\s*[:«\"\s]*(.+?)[\s»\".!?]*$",
+    re.I,
+)
+_RE_VOICE_ALIAS = re.compile(
+    r"^\s*(?:quand\s+tu\s+entends\s+[«\"]?(.+?)[»\"]?\s+je\s+veux\s+dire\s+[«\"]?(.+?)[»\"]?"
+    r"|corrige\s+(?:le\s+mot|l['’]expression)\s+[«\"]?(.+?)[»\"]?\s+(?:par|en)\s+[«\"]?(.+?)[»\"]?)\s*[.!?]*$",
+    re.I,
+)
+_RE_VOICE_WORD = re.compile(
+    r"^\s*(?:ajoute|apprends)\s+(?:le\s+mot\s+)?[«\"]?([\wÀ-ÿ'-]{2,40})[»\"]?\s+(?:[àa]|dans)\s+ton\s+vocabulaire\s*[.!?]*$",
+    re.I,
+)
+_RE_ROUTINE_ADD = re.compile(
+    r"^\s*quand\s+je\s+dis\s+[«\"](.+?)[»\"]\s*[,:]?\s*fais\s+(.+)$",
+    re.I,
+)
+_RE_LEARN_RULE = re.compile(
+    r"^\s*(?:retiens\s+pour\s+la\s+prochaine\s+fois\s+que|ne\s+refais\s+plus\s+l['’]erreur\s*[:,-]?)\s*(.+)$",
+    re.I,
+)
+_RE_ANALYZE_ERRORS = re.compile(
+    r"\b(?:analyse\s+tes\s+erreurs|corrige\s+ta\s+derni[èe]re\s+erreur|r[ée]pare\s+(?:ta|la)\s+derni[èe]re\s+erreur|fais\s+ton\s+bilan(?:\s+d['’]apprentissage)?)\b",
+    re.I,
+)
 
 
 @dataclass
@@ -225,6 +250,12 @@ class Assistant:
         consent=None,
         generator=None,
         self_improve=None,
+        skill_store=None,
+        routine_store=None,
+        voice_lexicon=None,
+        learning=None,
+        golden_suite=None,
+        web_studio=None,
         settings_provider=None,
     ) -> None:
         self.store = store
@@ -255,6 +286,15 @@ class Assistant:
         self._consent = consent
         self._generator = generator
         self._self_improve = self_improve
+        self._skill_store = skill_store
+        self._routine_store = routine_store
+        self._voice_lexicon = voice_lexicon
+        self._learning = learning
+        self._golden_suite = golden_suite
+        self._web_studio = web_studio
+        self._last_user_text: str = ""
+        self._routine_depth = 0
+        self._voice_retry_active = False
         self._settings_provider = settings_provider
 
     def _notify_activity(self) -> None:
@@ -264,14 +304,71 @@ class Assistant:
             except Exception:
                 pass
 
+    def _finish(self, user_text: str, reply: AssistantReply, source: str, publish: bool) -> AssistantReply:
+        return self._publish(user_text, reply, source) if publish else reply
+
     # ------------------------------------------------------------- haut niveau
-    async def handle_text(self, text: str, *, source: str = "text") -> AssistantReply:
+    async def handle_text(self, text: str, *, source: str = "text", publish: bool = True) -> AssistantReply:
         text = (text or "").strip()
         self._notify_activity()
         if not text:
             return AssistantReply("Je n'ai rien entendu.", source="local")
 
-        # Confirmation en attente ?
+        has_pending = self._pending_action in ("delete_notes", "delete_note", "clear_scene") or self._pending_service is not None
+
+        # Corrections vocales directes (« non j'ai dit ... ») avant application d'alias.
+        m_fix = _RE_VOICE_FIX_LAST.match(text)
+        if m_fix and (self._voice_lexicon is not None or self._learning is not None or has_pending):
+            corrected = m_fix.group(1).strip()
+            if has_pending:
+                # Annule la confirmation destructive en attente sans aliaser l'ancienne commande.
+                self._pending_action = None
+                self._pending_note_id = None
+                self._pending_service = None
+            else:
+                heard = (
+                    self._voice_lexicon.last_raw_transcript(exclude=text)
+                    if (self._voice_lexicon is not None and (source == "voice" or not self._last_user_text))
+                    else None
+                ) or self._last_user_text
+                if self._voice_lexicon is not None and heard and heard.lower() != corrected.lower() and len(heard.split()) <= 6:
+                    try:
+                        self._voice_lexicon.set_replacement(heard, corrected)
+                    except Exception:
+                        pass
+                if self._learning is not None and corrected:
+                    try:
+                        self._learning.record_episode(
+                            heard or corrected,
+                            f"Comprendre « {corrected} » au lieu de « {heard} »",
+                            domain="voice",
+                            failure_kind="voice_correction",
+                            pinned=True,
+                        )
+                    except Exception:
+                        pass
+                if self._golden_suite is not None and heard and corrected:
+                    try:
+                        self._golden_suite.add_case(corrected, domain="voice", note=f"corrigé depuis {heard}")
+                    except Exception:
+                        pass
+                self.bus.publish({"type": "self_improve_updated"})
+            if corrected and not self._voice_retry_active:
+                self._voice_retry_active = True
+                try:
+                    sub = await self.handle_text(corrected, source=source, publish=False)
+                finally:
+                    self._voice_retry_active = False
+                sub.text = f"Corrigé (« {corrected} »). {sub.text}"
+                return self._finish(corrected, sub, source, publish)
+            return self._finish(
+                text,
+                AssistantReply(f"Noté : « {corrected} ».", source="local", action="voice_correction_saved"),
+                source,
+                publish,
+            )
+
+        # Confirmation en attente ? Traitée avant les méta-commandes et routines.
         if self._pending_action in ("delete_notes", "delete_note", "clear_scene"):
             action = self._pending_action
             note_id = self._pending_note_id
@@ -307,7 +404,7 @@ class Assistant:
                     )
             else:
                 reply = AssistantReply("Très bien, j'ai annulé la suppression.", source="local", action="cancelled")
-            return self._publish(text, reply, source)
+            return self._finish(text, reply, source, publish)
 
         if self._pending_service is not None:
             name, payload = self._pending_service
@@ -316,21 +413,154 @@ class Assistant:
                 reply = self._run_pending_service(name, payload)
             else:
                 reply = AssistantReply("Très bien, je n'ai rien fait.", source="local", action="cancelled")
-            return self._publish(text, reply, source)
+            return self._finish(text, reply, source, publish)
+
+        # Méta-commandes lexique AVANT apply_corrections (permet de modifier un alias existant).
+        m_alias = _RE_VOICE_ALIAS.match(text)
+        if m_alias and self._voice_lexicon is not None:
+            heard = (m_alias.group(1) or m_alias.group(3) or "").strip()
+            meant = (m_alias.group(2) or m_alias.group(4) or "").strip()
+            try:
+                self._voice_lexicon.set_replacement(heard, meant)
+                self.bus.publish({"type": "self_improve_updated"})
+                return self._finish(
+                    text,
+                    AssistantReply(
+                        f"C'est appris : quand j'entends « {heard} », je comprends « {meant} ».",
+                        source="local",
+                        action="voice_alias_saved",
+                    ),
+                    source,
+                    publish,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return self._finish(text, AssistantReply(f"Impossible d'enregistrer ({exc}).", source="local", action="noop"), source, publish)
+
+        m_word = _RE_VOICE_WORD.match(text)
+        if m_word and self._voice_lexicon is not None:
+            word = m_word.group(1).strip()
+            try:
+                self._voice_lexicon.add_word(word)
+                self.bus.publish({"type": "self_improve_updated"})
+                return self._finish(
+                    text,
+                    AssistantReply(f"Mot « {word} » ajouté à mon vocabulaire Whisper.", source="local", action="voice_word_saved"),
+                    source,
+                    publish,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return self._finish(text, AssistantReply(f"Impossible d'ajouter ce mot ({exc}).", source="local", action="noop"), source, publish)
+
+        if self._voice_lexicon is not None and source != "voice":
+            text, _ = self._voice_lexicon.apply_corrections(text)
+
+        m_routine = _RE_ROUTINE_ADD.match(text)
+        if m_routine and self._routine_store is not None:
+            trig = m_routine.group(1).strip()
+            raw_steps = m_routine.group(2).strip()
+            steps = [s.strip(" .!?") for s in re.split(r"\s+(?:puis|et\s+ensuite|ensuite)\s+|;", raw_steps, flags=re.I) if s.strip(" .!?")]
+            try:
+                saved = self._routine_store.save_routine(trig, steps)
+                self.bus.publish({"type": "self_improve_updated"})
+                return self._finish(
+                    text,
+                    AssistantReply(
+                        f"Routine « {saved['trigger']} » enregistrée ({len(saved['steps'])} étape(s)).",
+                        source="local",
+                        action="routine_saved",
+                    ),
+                    source,
+                    publish,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return self._finish(text, AssistantReply(f"Routine invalide ({exc}).", source="local", action="noop"), source, publish)
+
+        m_learn = _RE_LEARN_RULE.match(text)
+        if m_learn and (self._learning is not None or self._skill_store is not None):
+            rule = m_learn.group(1).strip().rstrip(".")
+            if self._learning is not None and rule:
+                try:
+                    self._learning.record_episode(self._last_user_text or rule, rule, failure_kind="explicit_rule", utility_score=2.0, pinned=True)
+                except Exception:
+                    pass
+            if self._skill_store is not None and rule:
+                try:
+                    from ..learning.engine import infer_domain
+
+                    dom = infer_domain(rule)
+                    slug = {"scene3d": "scene3d-architect", "web": "web-design"}.get(dom, "voice-intent")
+                    self._skill_store.append_learned_rule(slug, rule)
+                except Exception:
+                    pass
+            self.bus.publish({"type": "self_improve_updated"})
+            return self._finish(
+                text,
+                AssistantReply(f"C'est retenu : « {rule} ».", source="local", action="lesson_saved"),
+                source,
+                publish,
+            )
+
+        if _RE_ANALYZE_ERRORS.search(text) and (self._learning is not None or self._self_improve is not None):
+            parts: list[str] = []
+            if self._learning is not None:
+                rep = self._learning.consolidate(self._skill_store)
+                parts.append(
+                    f"Bilan : {rep['active_episodes']} leçon(s) active(s), "
+                    f"{rep['promoted']} promue(s) en skill, {rep['pruned']} élaguée(s)."
+                )
+            if self._self_improve is not None:
+                failures = self._self_improve.recent_failures()
+                if failures:
+                    try:
+                        prop = await self._self_improve.propose_fix_last_failure(failures[0]["id"])
+                        parts.append(
+                            f"Patch correctif {prop['id']} préparé dans 04 Évolution (statut : {prop['status']})."
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        parts.append(f"Erreur récente détectée ({failures[0]['error']}), mais patch non généré ({exc}).")
+                else:
+                    parts.append("Aucun crash outil récent à patcher.")
+            self.bus.publish({"type": "self_improve_updated"})
+            return self._finish(
+                text,
+                AssistantReply(" ".join(parts) or "Rien à corriger pour l'instant.", source="local", action="errors_analyzed"),
+                source,
+                publish,
+            )
+
+        # Exécution d'une routine vocale personnalisée (sans publier N fois chaque sous-étape).
+        if self._routine_store is not None and self._routine_depth == 0:
+            routine = self._routine_store.match_routine(text)
+            if routine is not None:
+                step_texts: list[str] = []
+                self._routine_depth += 1
+                try:
+                    for step in routine.get("steps") or []:
+                        res = await self.handle_text(str(step), source=source, publish=False)
+                        step_texts.append(res.text)
+                finally:
+                    self._routine_depth -= 1
+                joined = " ".join(t for t in step_texts if t) or "Routine exécutée."
+                return self._finish(
+                    text,
+                    AssistantReply(joined, source="local", action="routine_executed", data={"routine_id": routine["id"]}),
+                    source,
+                    publish,
+                )
 
         # Détails d'un modèle 3D : traité avant la détection de note (« ajoute… »).
         if re.search(r"\b(ajoute|ajouter|plus\s+de|encore)\s+(?:plus\s+de\s+|des\s+)?d[ée]tails\b", text, re.I):
             details_reply = self._try_services(text, source=source)
             if details_reply is not None:
-                return self._publish(text, details_reply, source)
+                return self._finish(text, details_reply, source, publish)
 
         follow_reply = self._try_camera_follow(text)
         if follow_reply is not None:
-            return self._publish(text, follow_reply, source)
+            return self._finish(text, follow_reply, source, publish)
 
         turn_reply = self._try_camera_turn(text)
         if turn_reply is not None:
-            return self._publish(text, turn_reply, source)
+            return self._finish(text, turn_reply, source, publish)
 
         # Auto-amélioration encadrée : génère une proposition testée (jamais appliquée sans clic).
         m_self = _RE_SELF_IMPROVE.match(text)
@@ -359,35 +589,35 @@ class Assistant:
                     source="local",
                     action="self_improve_error",
                 )
-            return self._publish(text, reply, source)
+            return self._finish(text, reply, source, publish)
 
         # Regarde-moi : recherche visuelle + centrage caméra (thread séparé pour
         # ne pas bloquer la boucle asyncio pendant les mouvements PTZ).
         if _RE_LOOK_AT_ME.search(text):
             reply = await self._look_at_user()
-            return self._publish(text, reply, source)
+            return self._finish(text, reply, source, publish)
 
         # Notes : actions IA / tâches / organisation (asynchrones pour le LLM)
         ai_reply = await self._try_notes_ai(text)
         if ai_reply is not None:
-            return self._publish(text, ai_reply, source)
+            return self._finish(text, ai_reply, source, publish)
 
         # Intentions locales
         local = self._try_local(text)
         if local is not None:
-            return self._publish(text, local, source)
+            return self._finish(text, local, source, publish)
 
         # Services étendus (écran, mémoire longue, agenda, e-mails, web, fichiers, PC, Blender)
         service_reply = self._try_services(text, source=source)
         if service_reply is not None:
-            return self._publish(text, service_reply, source)
+            return self._finish(text, service_reply, source, publish)
 
         # Agent outillé (perception, mémoire, caméra) sinon LLM avec contexte
         if self.agent is not None:
             reply = await self._ask_agent(text)
         else:
             reply = await self._ask_llm(text)
-        return self._publish(text, reply, source)
+        return self._finish(text, reply, source, publish)
 
     @staticmethod
     def _looks_local_or_service(text: str) -> bool:
@@ -411,6 +641,12 @@ class Assistant:
             _RE_CAMERA_TURN_ANGLE,
             _RE_LOOK_AT_ME,
             _RE_SELF_IMPROVE,
+            _RE_VOICE_FIX_LAST,
+            _RE_VOICE_ALIAS,
+            _RE_VOICE_WORD,
+            _RE_ROUTINE_ADD,
+            _RE_LEARN_RULE,
+            _RE_ANALYZE_ERRORS,
             _RE_YES,
             _RE_NO,
             _RE_VOIR,
@@ -589,12 +825,19 @@ class Assistant:
             yield {"type": "assistant_reply", "text": "Je n'ai rien entendu.", "source": "local"}
             return
         pending_local = self._pending_action is not None or self._pending_service is not None
-        if pending_local or self._looks_local_or_service(cleaned):
+        meta_local = bool(_RE_VOICE_FIX_LAST.match(cleaned) or _RE_VOICE_ALIAS.match(cleaned) or _RE_VOICE_WORD.match(cleaned))
+        eff = (
+            self._voice_lexicon.apply_corrections(cleaned)[0]
+            if (self._voice_lexicon is not None and source != "voice" and not meta_local)
+            else cleaned
+        )
+        is_routine = self._routine_store is not None and self._routine_store.match_routine(eff) is not None
+        if pending_local or meta_local or is_routine or self._looks_local_or_service(eff):
             reply = await self.handle_text(cleaned, source=source)
             yield {"type": "assistant_reply", "text": reply.text, "source": reply.source,
                    "action": reply.action, "provider": reply.provider, "model": reply.model}
             return
-        messages = self._context_messages(cleaned)
+        messages = self._context_messages(eff)
         pieces: list[str] = []
         self.bus.publish({"type": "assistant_progress", "phase": "thinking"})
         async for piece in stream_chat(messages):
@@ -1592,7 +1835,9 @@ class Assistant:
         if latency <= 0.0:
             latency = (_time.perf_counter() - t0) * 1000.0
         tool_calls = list(getattr(result, "tool_calls", []) or [])
+        base_data = dict(getattr(result, "data", None) or {})
         data = {
+            **base_data,
             "steps": int(getattr(result, "steps", 0) or 0),
             "tool_calls": tool_calls,
             "interrupted": bool(getattr(result, "interrupted", False)),
@@ -1610,6 +1855,28 @@ class Assistant:
     # ---------------------------------------------------------------- finalise
     def _publish(self, user_text: str, reply: AssistantReply, source: str) -> AssistantReply:
         """Mémorise l'échange et le publie sur le bus (UI, journal…)."""
+        self._last_user_text = user_text
+        if self._learning is not None:
+            try:
+                if source == "voice":
+                    self._learning.observe_voice_turn(
+                        user_text,
+                        succeeded=(reply.action != "transcript_cancelled"),
+                        lexicon=self._voice_lexicon,
+                        auto_alias=False,
+                    )
+                if reply.action in ("scene_undo", "cancelled", "transcript_cancelled"):
+                    self._learning.observe_undo()
+                else:
+                    self._learning.note_action(
+                        user_text,
+                        reply.action,
+                        domain=(reply.data or {}).get("domain"),
+                        episode_ids=(reply.data or {}).get("applied_episode_ids"),
+                        provider=reply.provider,
+                    )
+            except Exception:
+                pass
         try:
             self.store.add_message("user", user_text)
             self.store.add_message(

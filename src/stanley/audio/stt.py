@@ -13,6 +13,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,9 +103,11 @@ class WhisperSTT:
         model_dir: Path | str | None = None,
         compute_type: str = "int8",
         initial_prompt: str = PROJECT_VOCABULARY,
+        prompt_provider: Callable[[], str] | None = None,
     ) -> None:
         self.model_name = resolve_stt_model(model_name, gpu_available())
         self.initial_prompt = initial_prompt
+        self._prompt_provider = prompt_provider
         self.device = device
         self.model_dir = Path(model_dir) if model_dir else WHISPER_DIR / self.model_name
         self.compute_type = compute_type
@@ -171,11 +174,12 @@ class WhisperSTT:
         logprobs: list[float] = []
         no_speech: list[float] = []
         with self._lock:
+            prompt = self._prompt_provider() if self._prompt_provider is not None else self.initial_prompt
             segments, _info = self._model.transcribe(
                 audio,
                 language=FORCED_LANGUAGE,
                 beam_size=BEAM_SIZE,
-                initial_prompt=self.initial_prompt,
+                initial_prompt=prompt,
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 400},
                 condition_on_previous_text=False,

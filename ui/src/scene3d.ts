@@ -119,6 +119,8 @@ export interface Scene3DInstance {
   setTransformMode: (mode: "translate" | "rotate" | "scale") => void;
   frameSelection: () => void;
   resetView: () => void;
+  setAnimeStyle: (enabled: boolean) => void;
+  setSnapEnabled: (enabled: boolean) => void;
 }
 
 const RAD = Math.PI / 180;
@@ -150,7 +152,85 @@ function matFrom(obj: Scene3DObject): THREE.Material {
   return mat;
 }
 
-  function loadImportedModel(group: THREE.Group, obj: Scene3DObject, onLoaded?: () => boolean) {
+// Palette cel-shading 4 bandes (style anime Blue Protocol / Genshin Impact / Wuthering Waves).
+function createAnimeGradientMap(): THREE.DataTexture {
+  const data = new Uint8Array([
+    115, 115, 115, 255,
+    165, 165, 165, 255,
+    220, 220, 220, 255,
+    255, 255, 255, 255,
+  ]);
+  const tex = new THREE.DataTexture(data, 4, 1, THREE.RGBAFormat);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+const ANIME_GRADIENT_MAP = createAnimeGradientMap();
+
+function applyMeshStyle(rootObj: THREE.Object3D, animeMode: boolean): void {
+  rootObj.traverse((child: any) => {
+    if (!child.isMesh || !child.material) return;
+    if (child.geometry && !child.geometry.attributes?.normal) {
+      child.geometry.computeVertexNormals();
+    }
+    child.castShadow = !animeMode;
+    child.receiveShadow = !animeMode;
+    if (!child.userData.origMaterial) {
+      child.userData.origMaterial = child.material;
+    }
+    const orig = child.userData.origMaterial;
+    if (Array.isArray(orig)) return;
+    if (!animeMode) {
+      child.material = orig;
+      return;
+    }
+    if (!child.userData.toonMaterial) {
+      const hasMap = Boolean(orig.map);
+      child.userData.toonMaterial = new THREE.MeshToonMaterial({
+        color: hasMap ? 0xffffff : (orig.color ? orig.color.clone() : 0xffffff),
+        map: orig.map || null,
+        gradientMap: ANIME_GRADIENT_MAP,
+        side: orig.side ?? THREE.FrontSide,
+        alphaTest: orig.alphaTest ?? 0,
+        vertexColors: Boolean(orig.vertexColors),
+        transparent: Boolean(orig.transparent),
+        opacity: orig.opacity ?? 1,
+        emissive: orig.emissive ? orig.emissive.clone() : new THREE.Color(0x000000),
+        emissiveIntensity: orig.emissiveIntensity ?? 0,
+      });
+    }
+    child.material = child.userData.toonMaterial;
+  });
+}
+
+function disposeTree(node: THREE.Object3D): void {
+  for (const child of [...node.children]) disposeTree(child);
+  const mesh = node as THREE.Mesh;
+  mesh.geometry?.dispose?.();
+  const mats: any[] = [];
+  if (Array.isArray(mesh.material)) mats.push(...mesh.material);
+  else if (mesh.material) mats.push(mesh.material);
+  if ((mesh as any).userData?.origMaterial && !Array.isArray((mesh as any).userData.origMaterial)) {
+    mats.push((mesh as any).userData.origMaterial);
+  }
+  if ((mesh as any).userData?.toonMaterial) {
+    mats.push((mesh as any).userData.toonMaterial);
+  }
+  const seen = new Set<any>();
+  for (const m of mats) {
+    if (!m || seen.has(m)) continue;
+    seen.add(m);
+    for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap"]) {
+      m[key]?.dispose?.();
+    }
+    m.dispose?.();
+  }
+}
+
+  function loadImportedModel(group: THREE.Group, obj: Scene3DObject, isAnime: () => boolean, onLoaded?: () => boolean) {
     const url = obj.model_url;
     if (!url) return;
     const isObj = url.toLowerCase().endsWith(".obj");
@@ -165,12 +245,7 @@ function matFrom(obj: Scene3DObject): THREE.Material {
         const center = box.getCenter(new THREE.Vector3());
         rootObj.position.sub(new THREE.Vector3(center.x, box.min.y, center.z));
       }
-      rootObj.traverse((child: any) => {
-        if (child.isMesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
-        }
-      });
+      applyMeshStyle(rootObj, isAnime());
       group.clear();
       group.add(rootObj);
     };
@@ -182,7 +257,7 @@ function matFrom(obj: Scene3DObject): THREE.Material {
     }
   }
 
-  function buildMesh(obj: Scene3DObject, onLoaded?: () => boolean): THREE.Object3D | null {
+  function buildMesh(obj: Scene3DObject, isAnime: () => boolean, onLoaded?: () => boolean): THREE.Object3D | null {
     const [lx, ly, lz] = vec3(obj.size, [1, 1, 1]);
     const kind = obj.kind;
     if (kind === "imported" && obj.model_url) {
@@ -192,7 +267,7 @@ function matFrom(obj: Scene3DObject): THREE.Material {
       g.position.set(...vec3(obj.position));
       g.rotation.set(obj.rotation[0] * RAD, obj.rotation[1] * RAD, obj.rotation[2] * RAD);
       g.scale.set(...vec3(obj.scale, [1, 1, 1]));
-      loadImportedModel(g, obj, onLoaded);
+      loadImportedModel(g, obj, isAnime, onLoaded);
       return g;
     }
   let geo: THREE.BufferGeometry | null = null;
@@ -252,16 +327,17 @@ export function createScene3D(
   scene.background = new THREE.Color(0x02050a);
   scene.fog = new THREE.FogExp2(0x02050a, 0.04);
 
-  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 2000);
+  let animeStyle = true;
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.03, 2000);
   camera.position.set(3, 2, 4);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, premultipliedAlpha: false, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio ?? 1, 1.5));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio ?? 1, 1.25));
   renderer.setSize(viewportEl.clientWidth || 400, viewportEl.clientHeight || 300);
-  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.enabled = false;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.15;
+  renderer.toneMappingExposure = 1.22;
   viewportEl.appendChild(renderer.domElement);
 
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -271,21 +347,160 @@ export function createScene3D(
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
-  controls.dampingFactor = 0.05;
-  controls.screenSpacePanning = false;
-  controls.minDistance = 0.5;
-  controls.maxDistance = 100;
+  controls.dampingFactor = 0.06;
+  controls.screenSpacePanning = true;
+  controls.minDistance = 0.12;
+  controls.maxDistance = 80;
+  controls.zoomSpeed = 1.6;
+  controls.panSpeed = 1.2;
+  controls.rotateSpeed = 0.9;
+  (controls as any).zoomToCursor = true;
 
   const transformControls = new TransformControls(camera, renderer.domElement);
   transformControls.setSize(0.75);
   transformControls.space = "world";
   let isDraggingTransform = false;
+  let snapEnabled = true;
+  let applyingSnap = false;
+  const SNAP_THRESHOLD = 0.14;
+  const snapGuideMat = new THREE.LineBasicMaterial({ color: 0xff4fd8, transparent: true, opacity: 0.9, depthTest: false });
+  const snapGuides = new THREE.LineSegments(new THREE.BufferGeometry(), snapGuideMat);
+  snapGuides.visible = false;
+  snapGuides.renderOrder = 999;
+  snapGuides.frustumCulled = false;
+  scene.add(snapGuides);
+
+  function clearSnapGuides() {
+    snapGuides.visible = false;
+  }
+
+  function isDescendantOf(node: THREE.Object3D, ancestor: THREE.Object3D): boolean {
+    for (let p = node.parent; p; p = p.parent) {
+      if (p === ancestor) return true;
+    }
+    return false;
+  }
+
+  function applySnap(obj: THREE.Object3D) {
+    if (!snapEnabled || applyingSnap) {
+      if (!snapEnabled) clearSnapGuides();
+      return;
+    }
+    applyingSnap = true;
+    try {
+      obj.updateWorldMatrix(true, true);
+      const movingBox = new THREE.Box3().setFromObject(obj);
+      if (movingBox.isEmpty()) {
+        clearSnapGuides();
+        return;
+      }
+      const otherBoxes: THREE.Box3[] = [];
+      for (const node of pickableRoots()) {
+        if (node === obj || isDescendantOf(node, obj)) continue;
+        node.updateWorldMatrix(true, true);
+        const b = new THREE.Box3().setFromObject(node);
+        if (!b.isEmpty()) otherBoxes.push(b);
+      }
+
+      const mMin = movingBox.min;
+      const mMax = movingBox.max;
+      const mCtr = movingBox.getCenter(new THREE.Vector3());
+      const axes = ["x", "y", "z"] as const;
+      const worldDelta = new THREE.Vector3();
+      const snapped: { axis: "x" | "y" | "z"; targetVal: number; refBox: THREE.Box3 | null }[] = [];
+
+      for (const a of axes) {
+        let bestDelta = Infinity;
+        let bestTarget = 0;
+        let bestRef: THREE.Box3 | null = null;
+        const consider = (delta: number, targetVal: number, refBox: THREE.Box3 | null) => {
+          const ad = Math.abs(delta);
+          if (ad <= SNAP_THRESHOLD && ad < Math.abs(bestDelta)) {
+            bestDelta = delta;
+            bestTarget = targetVal;
+            bestRef = refBox;
+          }
+        };
+        if (a === "y") consider(0 - mMin.y, 0, null);
+        for (const oBox of otherBoxes) {
+          const oMin = oBox.min;
+          const oMax = oBox.max;
+          const oCtr = oBox.getCenter(new THREE.Vector3());
+          consider(oMax[a] - mMin[a], oMax[a], oBox);
+          consider(oMin[a] - mMax[a], oMin[a], oBox);
+          consider(oMin[a] - mMin[a], oMin[a], oBox);
+          consider(oMax[a] - mMax[a], oMax[a], oBox);
+          consider(oCtr[a] - mCtr[a], oCtr[a], oBox);
+        }
+        if (bestDelta !== Infinity) {
+          worldDelta[a] = bestDelta;
+          snapped.push({ axis: a, targetVal: bestTarget, refBox: bestRef });
+        }
+      }
+
+      if (!snapped.length) {
+        clearSnapGuides();
+        return;
+      }
+
+      if (obj.parent && obj.parent !== scene) {
+        const inv = obj.parent.matrixWorld.clone().invert();
+        const localDelta = worldDelta.clone().transformDirection(inv).multiplyScalar(worldDelta.length());
+        if (worldDelta.lengthSq() > 0) obj.position.add(localDelta);
+      } else {
+        obj.position.add(worldDelta);
+      }
+      movingBox.translate(worldDelta);
+
+      const verts: number[] = [];
+      const pad = 0.25;
+      for (const s of snapped) {
+        const ref = s.refBox;
+        if (s.axis === "x") {
+          const minZ = ref ? Math.min(movingBox.min.z, ref.min.z) - pad : movingBox.min.z - 1.5;
+          const maxZ = ref ? Math.max(movingBox.max.z, ref.max.z) + pad : movingBox.max.z + 1.5;
+          const y = ref ? (movingBox.min.y + movingBox.max.y) * 0.5 : Math.max(0.01, movingBox.min.y);
+          verts.push(s.targetVal, y, minZ, s.targetVal, y, maxZ);
+        } else if (s.axis === "z") {
+          const minX = ref ? Math.min(movingBox.min.x, ref.min.x) - pad : movingBox.min.x - 1.5;
+          const maxX = ref ? Math.max(movingBox.max.x, ref.max.x) + pad : movingBox.max.x + 1.5;
+          const y = ref ? (movingBox.min.y + movingBox.max.y) * 0.5 : Math.max(0.01, movingBox.min.y);
+          verts.push(minX, y, s.targetVal, maxX, y, s.targetVal);
+        } else {
+          // y: cross guides at snapped height
+          const minX = ref ? Math.min(movingBox.min.x, ref.min.x) - pad : movingBox.min.x - 1.5;
+          const maxX = ref ? Math.max(movingBox.max.x, ref.max.x) + pad : movingBox.max.x + 1.5;
+          const minZ = ref ? Math.min(movingBox.min.z, ref.min.z) - pad : movingBox.min.z - 1.5;
+          const maxZ = ref ? Math.max(movingBox.max.z, ref.max.z) + pad : movingBox.max.z + 1.5;
+          const cz = (movingBox.min.z + movingBox.max.z) * 0.5;
+          const cx = (movingBox.min.x + movingBox.max.x) * 0.5;
+          verts.push(minX, s.targetVal, cz, maxX, s.targetVal, cz);
+          verts.push(cx, s.targetVal, minZ, cx, s.targetVal, maxZ);
+        }
+      }
+      snapGuides.geometry.setAttribute("position", new THREE.Float32BufferAttribute(verts, 3));
+      snapGuides.geometry.computeBoundingSphere();
+      snapGuides.visible = true;
+    } finally {
+      applyingSnap = false;
+    }
+  }
+
   controls.addEventListener("change", requestRender);
   transformControls.addEventListener("change", requestRender);
+  transformControls.addEventListener("objectChange", () => {
+    if (isDraggingTransform && transformControls.mode === "translate" && selectedId != null) {
+      const o = objectsMap.get(selectedId);
+      if (o) applySnap(o);
+    }
+  });
   transformControls.addEventListener("dragging-changed", (event: any) => {
     isDraggingTransform = Boolean(event.value);
     controls.enabled = !event.value && currentMode !== "ar_cam";
-    if (!event.value) saveSelectedTransform();
+    if (!event.value) {
+      clearSnapGuides();
+      saveSelectedTransform();
+    }
   });
 
   // Lumières dynamiques (synchronisées depuis state.lights)
@@ -603,6 +818,8 @@ export function createScene3D(
     lightsMap.clear();
     envTex.dispose();
     scene.environment = null;
+    snapGuides.geometry.dispose();
+    snapGuideMat.dispose();
     renderer.dispose();
     controls.dispose();
     transformControls.dispose();
@@ -685,13 +902,6 @@ export function createScene3D(
       for (const o of state.objects) byId.set(o.id, o);
 
       const staleIds = new Set([...objectsMap.keys()].filter(id => !byId.has(id)));
-      function disposeTree(node: THREE.Object3D) {
-        for (const child of [...node.children]) disposeTree(child);
-        const resource = node as THREE.Mesh;
-        resource.geometry?.dispose();
-        const materials = Array.isArray(resource.material) ? resource.material : [resource.material];
-        for (const material of materials) material?.dispose?.();
-      }
       function detachKeptChildren(node: THREE.Object3D) {
         for (const child of [...node.children]) {
           const childId = child.userData?.serverId;
@@ -729,18 +939,16 @@ export function createScene3D(
           if (node) {
             for (const child of [...node.children]) node.remove(child);
             node.parent?.remove(node);
-            const mesh = node as THREE.Mesh;
-            mesh.geometry?.dispose();
-            const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-            for (const material of materials) material?.dispose?.();
+            disposeTree(node);
           }
-          const createdNode = buildMesh(obj, () => {
+          const createdNode = buildMesh(obj, () => animeStyle, () => {
             if (disposed || objectsMap.get(obj.id) !== createdNode) return false;
             window.setTimeout(() => requestRender(), 0);
             return true;
           });
           node = createdNode ?? undefined;
           if (!node) continue;
+          if (obj.kind !== "imported" && obj.kind !== "group") applyMeshStyle(node, animeStyle);
           node.userData.renderKey = key;
           objectsMap.set(obj.id, node);
         }
@@ -1211,6 +1419,20 @@ export function createScene3D(
     if (id != null) selectObject(id);
     showContextMenu(ev.clientX, ev.clientY, id ?? selectedId);
   });
+  renderer.domElement.addEventListener("dblclick", (ev) => {
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    pointer.set(((ev.clientX - rect.left) / rect.width) * 2 - 1, -(((ev.clientY - rect.top) / rect.height) * 2 - 1));
+    raycaster.setFromCamera(pointer, camera);
+    const hit = raycaster.intersectObjects(pickableRoots(), true)[0];
+    if (!hit) return;
+    const dist = Math.min(camera.position.distanceTo(hit.point), 1.6);
+    const dir = camera.position.clone().sub(hit.point).normalize();
+    controls.target.copy(hit.point);
+    camera.position.copy(hit.point).addScaledVector(dir, Math.max(dist, 0.35));
+    controls.update();
+    requestRender();
+  });
   document.addEventListener("click", (ev) => {
     const menu = document.getElementById("scene-context-menu");
     if (menu && !menu.contains(ev.target as Node)) hideContextMenu();
@@ -1283,6 +1505,7 @@ export function createScene3D(
   const pinched = [false, false];
   const dots: HTMLDivElement[] = [];
   let grab: { n: number; obj: THREE.Object3D; pos: THREE.Vector3; scale: THREE.Vector3; rotZ: number; hit: THREE.Vector3; dist: number; angle: number; lastPx?: THREE.Vector2 } | null = null;
+  let nav: { n: number; startPx: THREE.Vector2; startDist: number; startCamPos: THREE.Vector3; startTarget: THREE.Vector3 } | null = null;
 
   // Point de l'image caméra -> pixels du viewport (l'image est recadrée en "cover").
   function toPixels(p: number[]): THREE.Vector2 {
@@ -1313,6 +1536,7 @@ export function createScene3D(
   }
 
   function release() {
+    clearSnapGuides();
     if (!grab) return;
     const o = grab.obj;
     const px = grab.lastPx;
@@ -1378,7 +1602,10 @@ export function createScene3D(
       dot.style.background = pinched[i] ? "#58ffb0" : "transparent";
       if (pinched[i]) active.push(px);
     }
-    if (!active.length) return release();
+    if (!active.length) {
+      nav = null;
+      return release();
+    }
 
     const two = active.length === 2;
     const mid = two ? active[0].clone().add(active[1]).multiplyScalar(0.5) : active[0];
@@ -1388,8 +1615,47 @@ export function createScene3D(
 
     if (!grab || grab.n !== active.length) {
       let obj = grab?.obj ?? objectAt(mid);
-      if (!obj && two) obj = objectAt(active[0]) ?? objectAt(active[1]) ?? (selectedId != null ? objectsMap.get(selectedId) ?? null : null);
-      if (!obj) return;
+      if (!obj && two && !grab) obj = objectAt(active[0]) ?? objectAt(active[1]);
+      if (!obj) {
+        if (currentMode === "ar_cam") return;
+        if (!nav || nav.n !== active.length) {
+          nav = {
+            n: active.length,
+            startPx: mid.clone(),
+            startDist: dist,
+            startCamPos: camera.position.clone(),
+            startTarget: controls.target.clone(),
+          };
+          return;
+        }
+        const dx = mid.x - nav.startPx.x;
+        const dy = mid.y - nav.startPx.y;
+        const baseOffset = nav.startCamPos.clone().sub(nav.startTarget);
+        if (nav.n === 1) {
+          const sph = new THREE.Spherical().setFromVector3(baseOffset);
+          sph.theta -= dx * 0.0065;
+          sph.phi = THREE.MathUtils.clamp(sph.phi - dy * 0.0065, 0.08, Math.PI - 0.08);
+          baseOffset.setFromSpherical(sph);
+          camera.position.copy(nav.startTarget).add(baseOffset);
+          controls.target.copy(nav.startTarget);
+          camera.lookAt(controls.target);
+          requestRender();
+          return;
+        }
+        const baseRadius = Math.max(baseOffset.length(), controls.minDistance);
+        const nextRadius = THREE.MathUtils.clamp(baseRadius * (nav.startDist / dist), controls.minDistance, controls.maxDistance);
+        const dir = baseOffset.clone().normalize();
+        const right = new THREE.Vector3().crossVectors(camera.up, dir).normalize();
+        const up = new THREE.Vector3().crossVectors(dir, right).normalize();
+        const panScale = nextRadius * 0.0018;
+        const panOffset = right.multiplyScalar(-dx * panScale).addScaledVector(up, dy * panScale);
+        controls.target.copy(nav.startTarget).add(panOffset);
+        camera.position.copy(controls.target).addScaledVector(dir, nextRadius);
+        camera.lookAt(controls.target);
+        requestRender();
+        return;
+      }
+      nav = null;
       if (!grab) selectObject(obj.userData.serverId);
       grab = { n: active.length, obj, pos: obj.position.clone(), scale: obj.scale.clone(), rotZ: obj.rotation.z, hit: pointOnPlane(mid, obj.position), dist, angle, lastPx: mid.clone() };
       return;
@@ -1398,8 +1664,11 @@ export function createScene3D(
     const o = grab.obj;
     o.position.copy(grab.pos).add(pointOnPlane(mid, grab.pos).sub(grab.hit));
     if (two) {
+      clearSnapGuides();
       o.scale.copy(grab.scale).multiplyScalar(THREE.MathUtils.clamp(dist / grab.dist, 0.2, 5));
       o.rotation.z = grab.rotZ + angle - grab.angle;
+    } else {
+      applySnap(o);
     }
     requestRender();
   }
@@ -1577,6 +1846,20 @@ export function createScene3D(
     if (controlsMoving || hasAnimatedObjects || currentMode === "ar_cam" || currentMode === "ar_screen") requestRender();
   }
 
+  function setAnimeStyle(enabled: boolean) {
+    animeStyle = Boolean(enabled);
+    renderer.shadowMap.enabled = !animeStyle;
+    renderer.toneMappingExposure = animeStyle ? 1.22 : 1.12;
+    for (const node of objectsMap.values()) applyMeshStyle(node, animeStyle);
+    requestRender();
+  }
+
+  function setSnapEnabled(enabled: boolean) {
+    snapEnabled = Boolean(enabled);
+    if (!snapEnabled) clearSnapGuides();
+    requestRender();
+  }
+
   const publicAPI: Scene3DInstance = {
     init,
     dispose,
@@ -1591,6 +1874,8 @@ export function createScene3D(
     setTransformMode,
     frameSelection,
     resetView,
+    setAnimeStyle,
+    setSnapEnabled,
   };
   (publicAPI as any).addPrimitive = addPrimitive;
   (publicAPI as any).deleteSelected = deleteSelected;

@@ -21,7 +21,7 @@ import numpy as np
 from ..config import Settings, env
 from ..memory.store import MemoryStore
 from .audio_utils import resample, rms
-from .stt import WhisperSTT
+from .stt import PROJECT_VOCABULARY, WhisperSTT
 from .tts import PiperTTS
 from .wakeword import WakeWordDetector
 
@@ -45,11 +45,13 @@ class VoiceService:
         store: MemoryStore,
         assistant,  # stanley.brain.assistant.Assistant
         logger: logging.Logger | None = None,
+        lexicon=None,  # stanley.audio.lexicon.VoiceLexicon
     ) -> None:
         self._settings_provider = settings_provider
         self._bus = bus
         self._store = store
         self._assistant = assistant
+        self._lexicon = lexicon
         self.log = logger or logging.getLogger("stanley.voice")
 
         audio = settings_provider().audio
@@ -74,10 +76,20 @@ class VoiceService:
         self._calibrated_threshold: float = float(audio.vad_threshold)
         self._pending_confirmation: str | None = None
         self._followup_until: float = 0.0
+        self._wake_cooldown_until: float = 0.0
         self._speech_interrupted = False
         self._voice_identity = None  # callable optionnel (samples, rate) -> {action: allow|guest|keyboard}
 
-        self.stt = WhisperSTT(model_name=audio.stt_model, device=audio.stt_device)
+        prompt_provider = (
+            (lambda: self._lexicon.build_whisper_prompt(PROJECT_VOCABULARY))
+            if self._lexicon is not None
+            else None
+        )
+        self.stt = WhisperSTT(
+            model_name=audio.stt_model,
+            device=audio.stt_device,
+            prompt_provider=prompt_provider,
+        )
         self.tts = PiperTTS(
             voice_name=audio.tts_voice,
             output_device=audio.output_device,
@@ -155,6 +167,7 @@ class VoiceService:
             )
             self._stream.start()
             self.mic_error = None
+            self._wake_cooldown_until = time.perf_counter() + 1.5
             self._set_state("idle")
             self.log.info(
                 "Micro actif (%d Hz) — Espace = push-to-talk, wake word = %s",
@@ -263,15 +276,20 @@ class VoiceService:
                 if (
                     exp.followup_window_s > 0
                     and self._followup_until > now
-                    and level >= max(threshold * 1.5, 0.012)
+                    and now >= self._wake_cooldown_until
+                    and level >= max(threshold * 2.2, 0.018)
                 ):
                     # Conversation de suivi : pas besoin de répéter « Stanley ».
                     self._followup_until = 0.0
                     self._begin_capture_locked(wake=True, pre_roll=True)
                     self._set_state("listening", followup=True)
                     return
-                # Le wake word reste écouté pendant la fenêtre de suivi.
-                if self.wake is not None and self.wake.enabled:
+                # Wake word filtré par cooldown + grammaire stricte [unk] (garde le silence pour finaliser Vosk).
+                if (
+                    self.wake is not None
+                    and self.wake.enabled
+                    and now >= self._wake_cooldown_until
+                ):
                     mono16 = resample(block, audio.sample_rate, audio.stt_rate)
                     if self.wake.feed(mono16):
                         self.log.info("Wake word détecté — écoute")
@@ -326,6 +344,7 @@ class VoiceService:
         rate = self._settings_provider().audio.sample_rate
         self._capture = []
         self._speech_seen = False
+        self._wake_cooldown_until = time.perf_counter() + 1.2
         self._set_state("transcribing", reason=reason)
         loop = self._loop
         if loop is not None:
@@ -337,6 +356,7 @@ class VoiceService:
         self._capture = []
         self._pre_roll.clear()
         self._speech_seen = False
+        self._wake_cooldown_until = time.perf_counter() + 1.2
         self._set_state("idle", note=reason)
         if self.wake is not None:
             self.wake.reset()
@@ -366,23 +386,30 @@ class VoiceService:
                 self._set_state("idle", note="trop court")
                 return
             result = await asyncio.to_thread(self.stt.transcribe, mono16)
-            text = result.text.strip()
+            raw_text = result.text.strip()
+            corrections: list[dict[str, str]] = []
+            text = raw_text
+            if self._lexicon is not None and raw_text:
+                text, corrections = self._lexicon.apply_corrections(raw_text)
+                self._lexicon.record_transcript(raw_text, text, float(getattr(result, "confidence", 1.0)))
             self._last_transcript = text
-            self._bus.publish(
-                {
-                    "type": "assistant_transcript",
-                    "text": text,
-                    "latency_ms": round(result.latency_ms, 1),
-                    "model": result.model,
-                    "device": result.device,
-                    "language": getattr(result, "language", "fr"),
-                    "confidence": round(float(getattr(result, "confidence", 1.0)), 3),
-                    "uncertain": bool(getattr(result, "uncertain", False)),
-                    "input_rate": rate,
-                    "stt_rate": int(stt_rate),
-                    "resampled": int(rate) != int(stt_rate),
-                }
-            )
+            payload = {
+                "type": "assistant_transcript",
+                "text": text,
+                "latency_ms": round(result.latency_ms, 1),
+                "model": result.model,
+                "device": result.device,
+                "language": getattr(result, "language", "fr"),
+                "confidence": round(float(getattr(result, "confidence", 1.0)), 3),
+                "uncertain": bool(getattr(result, "uncertain", False)),
+                "input_rate": rate,
+                "stt_rate": int(stt_rate),
+                "resampled": int(rate) != int(stt_rate),
+            }
+            if corrections:
+                payload["raw_text"] = raw_text
+                payload["corrections"] = corrections
+            self._bus.publish(payload)
             if not text:
                 self._set_state("idle", note="rien compris")
                 return
@@ -528,6 +555,9 @@ class VoiceService:
                 )
         finally:
             self._publish_voice_level(0.0)
+            self._wake_cooldown_until = time.perf_counter() + 1.2
+            if self.wake is not None:
+                self.wake.reset()
             if self.state == "speaking":
                 self._set_state("idle")
 

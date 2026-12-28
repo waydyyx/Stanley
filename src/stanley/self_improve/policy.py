@@ -32,7 +32,27 @@ DENY_PREFIXES = (
 ALLOW_SAFE_EXACT = {"ui/index.html"}
 ALLOW_SAFE_PREFIXES = ("ui/src/", "src/stanley/scene3d/", "tests/unit/")
 ALLOW_EXTENDED_PREFIXES = ALLOW_SAFE_PREFIXES + ("src/stanley/brain/", "src/stanley/services/")
+ALLOW_FULL_PREFIXES = ALLOW_EXTENDED_PREFIXES + (
+    "src/stanley/audio/",
+    "src/stanley/vision/",
+    "src/stanley/agent/",
+    "src/stanley/memory/",
+    "src/stanley/pc/",
+    "src/stanley/screen/",
+    "src/stanley/bridges/",
+    "src/stanley/skills/",
+    "src/stanley/learning/",
+    "src/stanley/web_studio/",
+)
 ALLOWED_EXTENSIONS = {".py", ".ts", ".css", ".html", ".json", ".md"}
+
+
+def prefixes_for_tier(tier: str) -> tuple[str, ...]:
+    if tier == "full":
+        return ALLOW_FULL_PREFIXES
+    if tier == "extended":
+        return ALLOW_EXTENDED_PREFIXES
+    return ALLOW_SAFE_PREFIXES
 
 MAX_FILES_PER_PROPOSAL = 6
 MAX_DIFF_LINES = 600
@@ -78,14 +98,14 @@ def validate_rel_path(raw: str, *, tier: str = "safe", root: Path | None = None)
     if Path(norm).suffix.lower() not in ALLOWED_EXTENSIONS:
         return False, f"extension_interdite:{norm}"
 
-    prefixes = ALLOW_EXTENDED_PREFIXES if tier == "extended" else ALLOW_SAFE_PREFIXES
+    prefixes = prefixes_for_tier(tier)
     if low in ALLOW_SAFE_EXACT or any(low.startswith(prefix) for prefix in prefixes):
         return True, "ok"
     return False, f"hors_allowlist:{norm}"
 
 
 def list_allowlisted_files(root: Path, *, tier: str = "safe") -> list[str]:
-    prefixes = ALLOW_EXTENDED_PREFIXES if tier == "extended" else ALLOW_SAFE_PREFIXES
+    prefixes = prefixes_for_tier(tier)
     found: set[str] = set()
 
     for rel in ALLOW_SAFE_EXACT:

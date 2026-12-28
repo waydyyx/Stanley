@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import concurrent.futures
 import io
 import json
 import os
@@ -65,18 +66,49 @@ def _discover_comfy_launch(port: int, host: str = "127.0.0.1") -> tuple[list[str
     return cmd, root
 
 
-def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None = None, seed: int | None = None) -> dict[str, Any]:
+def _build_comfy_trellis_graph(
+    *,
+    prompt: str = "",
+    uploaded_image: str | None = None,
+    seed: int | None = None,
+    style: str | None = None,
+    quality: str | None = None,
+) -> dict[str, Any]:
     s = int(seed if seed is not None else (int(time.time() * 1000) & 0x7FFFFFFF))
+    eff_quality = (quality or os.environ.get("STANLEY_3D_QUALITY", "fast")).strip().lower()
+    if eff_quality == "high":
+        steps, target_faces, uv_res, bg_res = 12, 25000, 1024, 1024
+    else:
+        steps, target_faces, uv_res, bg_res = 8, 10000, 512, 512
+
+    eff_style = (style or os.environ.get("STANLEY_3D_STYLE", "anime_bpsr")).strip().lower()
+    low_prompt = (prompt or "").lower()
+    wants_realistic = eff_style == "realistic" or any(
+        w in low_prompt for w in ("photorealistic", "réaliste", "realiste", "hyperrealistic")
+    )
+
     graph: dict[str, Any] = {}
     if uploaded_image:
         graph["8"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_image}}
         img_ref: list[Any] = ["8", 0]
     else:
-        pos_text = (
-            f"single 3d asset of {prompt}, full object centered, isolated on solid dark background, "
-            "clean studio lighting, sharp geometric details, isometric three-quarter view"
-        )
-        neg_text = "text, watermark, blurry, cropped, multiple objects, cluttered background, frame, border"
+        if wants_realistic:
+            pos_text = (
+                f"single 3d asset of {prompt}, full object centered, isolated on solid dark background, "
+                "clean studio lighting, sharp geometric details, isometric three-quarter view"
+            )
+            neg_text = "text, watermark, blurry, cropped, multiple objects, cluttered background, frame, border"
+        else:
+            pos_text = (
+                f"stylized anime 3d game asset of {prompt}, Blue Protocol Star Resonance art style, "
+                "Wuthering Waves and Genshin Impact cel-shaded aesthetic, vibrant clean hand-painted anime textures, "
+                "crisp silhouette, soft luminous studio lighting, full object centered, isolated on solid dark background, "
+                "isometric three-quarter view"
+            )
+            neg_text = (
+                "photorealistic, gritty photo, muddy colors, noisy grunge texture, dark murky lighting, "
+                "text, watermark, blurry, cropped, multiple objects, cluttered background, frame, border"
+            )
         graph.update(
             {
                 "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sd_xl_turbo_1.0_fp16.safetensors"}},
@@ -100,11 +132,11 @@ def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None =
     graph.update(
         {
             "10": {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": "birefnet.safetensors"}},
-            "11": {"class_type": "RemoveBackground", "inputs": {"bg_removal_model": ["10", 0], "image": img_ref, "resolution": 1024}},
+            "11": {"class_type": "RemoveBackground", "inputs": {"bg_removal_model": ["10", 0], "image": img_ref, "resolution": bg_res}},
             "12": {
                 "class_type": "ImageCropToMask",
                 "inputs": {
-                    "images": img_ref, "masks": ["11", 0], "width": 1024, "height": 1024,
+                    "images": img_ref, "masks": ["11", 0], "width": bg_res, "height": bg_res,
                     "pad_factor": 1.05, "grow_mask": 0, "background": "#000000",
                 },
             },
@@ -120,7 +152,7 @@ def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None =
             "22": {
                 "class_type": "KSampler",
                 "inputs": {
-                    "model": ["21", 0], "seed": s, "steps": 12, "cfg": 7.5, "sampler_name": "euler",
+                    "model": ["21", 0], "seed": s, "steps": steps, "cfg": 7.5, "sampler_name": "euler",
                     "scheduler": "normal", "positive": ["14", 0], "negative": ["14", 1],
                     "latent_image": ["18", 0], "denoise": 1.0,
                 },
@@ -132,7 +164,7 @@ def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None =
             "27": {
                 "class_type": "KSampler",
                 "inputs": {
-                    "model": ["26", 0], "seed": s + 1, "steps": 12, "cfg": 7.5, "sampler_name": "euler",
+                    "model": ["26", 0], "seed": s + 1, "steps": steps, "cfg": 7.5, "sampler_name": "euler",
                     "scheduler": "normal", "positive": ["24", 0], "negative": ["24", 1],
                     "latent_image": ["24", 2], "denoise": 1.0,
                 },
@@ -142,16 +174,16 @@ def _build_comfy_trellis_graph(*, prompt: str = "", uploaded_image: str | None =
             "32": {
                 "class_type": "KSampler",
                 "inputs": {
-                    "model": ["15", 0], "seed": s + 3, "steps": 12, "cfg": 1.0, "sampler_name": "euler",
+                    "model": ["15", 0], "seed": s + 3, "steps": steps, "cfg": 1.0, "sampler_name": "euler",
                     "scheduler": "normal", "positive": ["31", 0], "negative": ["31", 1],
                     "latent_image": ["31", 2], "denoise": 1.0,
                 },
             },
             "33": {"class_type": "VaeDecodeTextureTrellis", "inputs": {"samples": ["32", 0], "vae": ["17", 0], "shape_subdivides": ["30", 1]}},
-            "34": {"class_type": "DecimateMesh", "inputs": {"mesh": ["30", 0], "target_face_count": 50000, "placement_mode": "midpoint"}},
+            "34": {"class_type": "DecimateMesh", "inputs": {"mesh": ["30", 0], "target_face_count": target_faces, "placement_mode": "midpoint"}},
             "35": {"class_type": "MeshSmoothNormals", "inputs": {"mesh": ["34", 0], "crease_angle": 180.0}},
-            "36": {"class_type": "UnwrapMesh", "inputs": {"mesh": ["35", 0], "segmenter": "pec", "resolution": 1024, "padding": 1, "weld_distance": 0.0002}},
-            "37": {"class_type": "BakeTextureFromVoxel", "inputs": {"mesh": ["36", 0], "voxel_colors": ["33", 0], "reference_mesh": ["30", 0], "texture_size": 1024}},
+            "36": {"class_type": "UnwrapMesh", "inputs": {"mesh": ["35", 0], "segmenter": "pec", "resolution": uv_res, "padding": 1, "weld_distance": 0.0002}},
+            "37": {"class_type": "BakeTextureFromVoxel", "inputs": {"mesh": ["36", 0], "voxel_colors": ["33", 0], "reference_mesh": ["30", 0], "texture_size": uv_res}},
             "38": {"class_type": "ApplyTextureToMesh", "inputs": {"mesh": ["36", 0], "base_color": ["37", 0], "metallic": ["37", 1], "roughness": ["37", 2]}},
             "39": {"class_type": "SaveGLB", "inputs": {"mesh": ["38", 0], "filename_prefix": "3d/stanley"}},
         }
@@ -785,6 +817,9 @@ class GenerationService:
         self.procedural = ProceduralBackend()
         self.adapter = AdapterBackend(models_dir=models_dir)
         self._lock = threading.Lock()
+        self._bg_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="stanley-3d-gen"
+        )
 
     def status(self) -> dict[str, Any]:
         return {
@@ -806,10 +841,67 @@ class GenerationService:
         scale: Any = None,
         color: str | None = None,
         use_adapter: bool = False,
+        async_swap: bool = False,
     ) -> dict[str, Any]:
         text = (prompt or "").strip()
         if not text:
             raise Scene3DError("prompt_manquant")
+        # Placement immédiat (< 1 s) d'un aperçu puis remplacement par le vrai GLB anime en arrière-plan.
+        if async_swap and self.adapter.available() and self.adapter.comfy_url:
+            obj_name = name or re.sub(r"[^a-zA-Z0-9_-]+", "_", text).strip("_")[:40] or "modele_ia"
+            with self.store._lock:  # noqa: SLF001
+                self.store._push_undo_locked()  # noqa: SLF001
+                placeholder = self.store._new_object_locked(  # noqa: SLF001
+                    {
+                        "kind": "sphere",
+                        "name": obj_name,
+                        "position": list(position) if position is not None else [0.0, 0.8, 0.0],
+                        "rotation": list(rotation) if rotation is not None else [0.0, 0.0, 0.0],
+                        "scale": list(scale) if scale is not None else [1.0, 1.0, 1.0],
+                        "size": [1.1, 1.1, 1.1],
+                        "material": self.store._default_material(color or "#79cbdc", roughness=0.45),  # noqa: SLF001
+                        "animation": {"kind": "rotate", "speed": 1.6, "amplitude": 0.25, "axis": "y"},
+                        "note": "Génération 3D Blue Protocol en cours (~15-25 s)...",
+                    }
+                )
+                placeholder_id = placeholder["id"]
+                self.store._selected_id = placeholder_id  # noqa: SLF001
+                state = self.store.state()
+            self.store._commit("generate_3d_pending")  # noqa: SLF001
+
+            def _finish_async() -> None:
+                res = self.adapter.generate_text(text)
+                with self.store._lock:  # noqa: SLF001
+                    target = next(
+                        (o for o in self.store._objects if o.get("id") == placeholder_id),  # noqa: SLF001
+                        None,
+                    )
+                    if target is None:
+                        return
+                    if res.ok and res.model_url:
+                        target["kind"] = "imported"
+                        target["model_url"] = res.model_url
+                        target["animation"] = {"kind": "none", "speed": 1.0, "amplitude": 0.25, "axis": "y"}
+                        target["note"] = res.note
+                    else:
+                        target["animation"] = {"kind": "none", "speed": 1.0, "amplitude": 0.25, "axis": "y"}
+                        target["note"] = f"Génération échouée ({res.error or 'erreur'})."
+                self.store._commit("generate_3d_ready")  # noqa: SLF001
+
+            self._bg_pool.submit(_finish_async)
+            return {
+                "ok": True,
+                "method": "comfyui_trellis2_async",
+                "pending": True,
+                "template": "trellis2_glb",
+                "objects": [placeholder],
+                "group": None,
+                "children": [],
+                "state": state,
+                "note": "Aperçu placé immédiatement ; le modèle 3D anime Blue Protocol arrive en arrière-plan (~15-25 s).",
+                "estimated": False,
+                "model_3d_genere_par_ia": True,
+            }
         chosen = None
         if self.adapter.available() and (use_adapter or self.procedural._infer_template(text) is None):
             chosen = self.adapter.generate_text(text)

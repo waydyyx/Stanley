@@ -71,6 +71,7 @@ class PiperTTS:
         self.volume = volume
         self._voice = None
         self._lock = threading.Lock()
+        self._speak_lock = threading.Lock()
         self._stop = threading.Event()
         self._speaking = threading.Event()
 
@@ -140,65 +141,68 @@ class PiperTTS:
             except Exception:  # noqa: BLE001
                 pass
 
-        self._stop.clear()
-        started = time.perf_counter()
-        played_s = 0.0
-        self._speaking.set()
-        try:
-            for sentence in chunks:
-                if self._stop.is_set() or (should_stop is not None and should_stop()):
-                    break
-                try:
-                    audio, rate = self.synthesize(sentence)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Synthèse Piper échouée : %s", exc)
-                    break
-                if audio.size == 0:
-                    continue
-                if self.volume != 1.0:
-                    audio = np.clip(audio * self.volume, -1.0, 1.0)
-                envelope = audio_envelope(audio, rate)
-                frame_s = 0.04
-                done = threading.Event()
-
-                def _wait_audio() -> None:
-                    try:
-                        sd.wait()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    finally:
-                        done.set()
-
-                try:
-                    sd.play(audio, samplerate=rate, device=self.output_device)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Lecture audio échouée : %s", exc)
-                    break
-                waiter = threading.Thread(target=_wait_audio, daemon=True, name="stanley-tts-wait")
-                waiter.start()
-                audio_started = time.perf_counter()
-                last_emit = -frame_s
-                stop_requested = False
-                while not done.wait(0.01):
+        # Sérialise PortAudio : deux appels concurrents à sd.play() corrompent le tas natif sous Windows.
+        self.stop()
+        with self._speak_lock:
+            self._stop.clear()
+            started = time.perf_counter()
+            played_s = 0.0
+            self._speaking.set()
+            try:
+                for sentence in chunks:
                     if self._stop.is_set() or (should_stop is not None and should_stop()):
-                        stop_requested = True
+                        break
+                    try:
+                        audio, rate = self.synthesize(sentence)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Synthèse Piper échouée : %s", exc)
+                        break
+                    if audio.size == 0:
+                        continue
+                    if self.volume != 1.0:
+                        audio = np.clip(audio * self.volume, -1.0, 1.0)
+                    envelope = audio_envelope(audio, rate)
+                    frame_s = 0.04
+                    done = threading.Event()
+
+                    def _wait_audio() -> None:
                         try:
-                            sd.stop()
+                            sd.wait()
                         except Exception:  # noqa: BLE001
                             pass
+                        finally:
+                            done.set()
+
+                    try:
+                        sd.play(audio, samplerate=rate, device=self.output_device)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Lecture audio échouée : %s", exc)
                         break
-                    if on_level is not None:
-                        elapsed = time.perf_counter() - audio_started
-                        if elapsed - last_emit >= frame_s:
-                            last_emit = elapsed
-                            idx = int(elapsed / frame_s)
-                            emit(envelope[idx] if 0 <= idx < len(envelope) else 0.0)
-                waiter.join(timeout=0.5)
-                emit(0.0)
-                played_s = time.perf_counter() - started
-                if stop_requested or self._stop.is_set() or (should_stop is not None and should_stop()):
-                    break
-        finally:
-            self._speaking.clear()
-            self._stop.clear()
-        return played_s
+                    waiter = threading.Thread(target=_wait_audio, daemon=True, name="stanley-tts-wait")
+                    waiter.start()
+                    audio_started = time.perf_counter()
+                    last_emit = -frame_s
+                    stop_requested = False
+                    while not done.wait(0.01):
+                        if self._stop.is_set() or (should_stop is not None and should_stop()):
+                            stop_requested = True
+                            try:
+                                sd.stop()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            break
+                        if on_level is not None:
+                            elapsed = time.perf_counter() - audio_started
+                            if elapsed - last_emit >= frame_s:
+                                last_emit = elapsed
+                                idx = int(elapsed / frame_s)
+                                emit(envelope[idx] if 0 <= idx < len(envelope) else 0.0)
+                    waiter.join(timeout=0.5)
+                    emit(0.0)
+                    played_s += time.perf_counter() - started
+                    if stop_requested or self._stop.is_set() or (should_stop is not None and should_stop()):
+                        break
+            finally:
+                self._speaking.clear()
+                self._stop.clear()
+            return played_s

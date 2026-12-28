@@ -243,6 +243,8 @@
                   <button type="button" class="transform-btn" data-transform-mode="scale" aria-pressed="false" title="Redimensionner l'objet">Échelle</button>
                   <button type="button" class="transform-btn transform-view-btn" id="btn-scene-frame" title="Cadrer la sélection">Cadrer</button>
                   <button type="button" class="transform-btn transform-view-btn" id="btn-scene-view-reset" title="Réinitialiser la vue">Vue initiale</button>
+                  <button type="button" class="transform-btn active" id="btn-scene-anime-style" aria-pressed="true" title="Basculer rendu Anime (Blue Protocol) / PBR">Style: Anime</button>
+                  <button type="button" class="transform-btn active" id="btn-scene-snap" aria-pressed="true" title="Aimantation et guides d'alignement (style Canva)">Aimant: ON</button>
                 </div>
                   <button type="button" class="ghost small scene-drawer-toggle" id="btn-scene-left-toggle" aria-controls="scene-left-panel" aria-expanded="false">☰ Hiérarchie</button>
                   <button type="button" class="ghost small scene-drawer-toggle" id="btn-scene-right-toggle" aria-controls="scene-right-panel" aria-expanded="false">Propriétés ☰</button>
@@ -309,7 +311,7 @@
                       <div id="scene3d-loading" class="scene3d-loading">Chargement de l'éditeur 3D…</div>
                     </div>
                     <div id="scene3d-hints" class="scene3d-hints">
-                      Pincement : sélectionner · Main ouverte : déplacer · Pouce/index écarté : redimensionner
+                      Objet : 1 main déplacer (aimanté) · 2 mains taille/rotation | Vide : 1 main tourner la vue · 2 mains zoom/déplacer
                     </div>
                   </div>
                   <div class="scene-splitter" id="scene-splitter-right" data-splitter="right" role="separator" aria-orientation="vertical" aria-label="Redimensionner le panneau droit" aria-valuemin="200" aria-valuemax="560" aria-valuenow="300" tabindex="0"></div>

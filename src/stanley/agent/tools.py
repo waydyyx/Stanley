@@ -74,6 +74,13 @@ class AgentContext:
     scene: Any | None = None
     scene_library: Any | None = None
     generator: Any | None = None
+    skill_store: Any | None = None
+    routine_store: Any | None = None
+    voice_lexicon: Any | None = None
+    learning: Any | None = None
+    golden_suite: Any | None = None
+    self_improve: Any | None = None
+    web_studio: Any | None = None
 
     def agent_settings(self) -> AgentSettings:
         return _agent_settings(self.settings_provider())
@@ -965,6 +972,18 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
         ) -> dict:
             if ctx.generator is None:
                 raise ToolError("generateur_3d_indisponible")
+            if ctx.routine_store is not None:
+                try:
+                    recipe = ctx.routine_store.find_recipe(f"{name or ''} {prompt}")
+                    if recipe is not None:
+                        prompt = f"{prompt} ({recipe['english_prompt']})"
+                        if not color and recipe.get("color"):
+                            color = str(recipe["color"])
+                        if scale is None and recipe.get("scale") not in (None, 1.0):
+                            s = float(recipe["scale"])
+                            scale = [s, s, s]
+                except Exception:
+                    pass
             if ctx.generator.adapter.available() and ctx.event_cb is not None:
                 try:
                     ctx.event_cb(
@@ -979,6 +998,7 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
             return _scene_call(
                 ctx.generator.generate_text, prompt, name=name, position=position,
                 rotation=rotation, scale=scale, color=color, use_adapter=use_adapter,
+                async_swap=bool(ctx.generator.adapter.comfy_url),
             )
 
         def generate_3d_from_image(
@@ -1175,7 +1195,7 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
             ("select_object", "Sélectionne un objet 3D par nom/id (ou clear=true pour désélectionner).", "name?: str, id?: int, clear?: bool", select_object),
             ("create_primitive", "Crée une primitive 3D (box, sphere, cylinder, cone, plane, torus) dans la scène partagée.", "kind: str = box, name?, color?, position?: [x,y,z], rotation?: [rx,ry,rz] degrés, scale?: [sx,sy,sz], size?: [lx,ly,lz], material?: dict, parent?: str, note?: str", create_primitive),
             ("create_procedural_model", "Croquis rapide en primitives géométriques simples (low-poly). N'utilise cet outil QUE si l'utilisateur demande explicitement une forme rapide/simple ou si generate_3d_model échoue. template exact : village, foret, montagne, falaise, riviere, feu_de_camp, maison, bonhomme, piscine, chaise, table, arbre ou robot.", "template: str, name?, position?, rotation?, scale?, color?, scale_factor?: number", create_procedural_model),
-            ("generate_3d_model", "OUTIL PRINCIPAL pour créer tout modèle 3D détaillé et réaliste via ComfyUI + TRELLIS.2 (montagne, cascade, village, château, maison, arbre, dragon, personnage, objet libre). Passe un prompt en anglais riche et descriptif (ex. 'snowy alpine mountain with waterfall and pine trees').", "prompt: str, name?, position?, rotation?, scale?, color?, use_adapter?: bool", create_3d_object_from_prompt),
+            ("generate_3d_model", "OUTIL PRINCIPAL pour créer tout modèle 3D via ComfyUI + TRELLIS.2. Place un aperçu instantané puis remplace par le vrai GLB. Privilégie par défaut un style anime/manga vibrant inspiré de Blue Protocol: Star Resonance, Wuthering Waves et Genshin Impact (sauf si l'utilisateur demande réaliste).", "prompt: str, name?, position?, rotation?, scale?, color?, use_adapter?: bool", create_3d_object_from_prompt),
             ("generate_3d_from_image", "Reconstruction estimée en relief 2.5D (image base64) : uniquement les pixels visibles, pas de faces cachées.", "image_base64: str, prompt?: str, name?, position?, cols?: int, rows?: int", generate_3d_from_image),
             ("import_3d_model", "Déclare un modèle GLB/GLTF/OBJ importé dans la scène (URL servie localement).", "name: str, model_url: str, position?, rotation?, scale?, color?", import_3d_model),
             ("delete_object", "Supprime un objet 3D (et ses enfants pour un groupe) ; sans nom/id cible la sélection.", "name?: str, id?: int", delete_object),
@@ -1252,4 +1272,129 @@ def build_tool_registry(ctx: AgentContext) -> ToolRegistry:
         reg.register("search_notes", "Recherche locale dans les notes (mots, préfixes, classement).", "query: str, limit?: int", search_notes)
         reg.register("update_note", "Modifie une note (contenu, dossier, tags, favori).", "note_id: int, content?: str, folder?: str, tags?: str, favorite?: bool", update_note)
         reg.register("delete_note", "Supprime une note par son id.", "note_id: int", delete_note)
+
+    # ---------------------------------------------- outils skills / apprentissage
+    if ctx.skill_store is not None:
+        skills = ctx.skill_store
+
+        def list_skills() -> dict:
+            return {"ok": True, "skills": skills.list_skills()}
+
+        def read_skill(slug: str) -> dict:
+            try:
+                return {"ok": True, "skill": skills.get_skill(slug)}
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        def save_skill(name: str, triggers: str, instructions: str, slug: str | None = None) -> dict:
+            try:
+                saved = skills.save_skill(name, triggers, instructions, slug=slug)
+                if ctx.event_cb:
+                    ctx.event_cb({"type": "self_improve_updated"})
+                return {"ok": True, "skill": saved}
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        def remember_skill_rule(slug: str, rule: str) -> dict:
+            try:
+                updated = skills.append_learned_rule(slug, rule)
+                if ctx.event_cb:
+                    ctx.event_cb({"type": "self_improve_updated"})
+                return {"ok": True, "skill": updated}
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        reg.register("list_skills", "Liste les skills (SKILL.md) actifs et inactifs.", "", list_skills)
+        reg.register("read_skill", "Lit le contenu complet d'un skill par slug.", "slug: str", read_skill)
+        reg.register("save_skill", "Crée ou met à jour un skill Markdown (archivé avec rollback).", "name: str, triggers: str, instructions: str, slug?: str", save_skill)
+        reg.register("remember_skill_rule", "Ajoute une règle apprise durablement à un skill existant.", "slug: str, rule: str", remember_skill_rule)
+
+    if ctx.routine_store is not None:
+        routines = ctx.routine_store
+
+        def save_3d_recipe(name: str, english_prompt: str, scale: float = 1.0, color: str | None = None) -> dict:
+            try:
+                rec = routines.save_recipe(name, english_prompt, scale=scale, color=color)
+                if ctx.event_cb:
+                    ctx.event_cb({"type": "self_improve_updated"})
+                return {"ok": True, "recipe": rec}
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        reg.register("save_3d_recipe", "Mémorise une recette 3D gagnante (prompt anglais TRELLIS.2, échelle, couleur).", "name: str, english_prompt: str, scale?: number, color?: str", save_3d_recipe)
+
+    if ctx.voice_lexicon is not None:
+        lexicon = ctx.voice_lexicon
+
+        def learn_voice_correction(heard: str, meant: str, vocabulary_word: str | None = None) -> dict:
+            try:
+                lexicon.set_replacement(heard, meant)
+                if vocabulary_word:
+                    lexicon.add_word(vocabulary_word)
+                if ctx.event_cb:
+                    ctx.event_cb({"type": "self_improve_updated"})
+                return {"ok": True, "heard": heard, "meant": meant}
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        reg.register("learn_voice_correction", "Apprend une correction vocale (« entendu » -> « voulu ») pour Whisper.", "heard: str, meant: str, vocabulary_word?: str", learn_voice_correction)
+
+    if ctx.learning is not None:
+        learner = ctx.learning
+
+        def record_lesson(trigger_text: str, lesson: str, domain: str | None = None) -> dict:
+            try:
+                ep = learner.record_episode(trigger_text, lesson, domain=domain, failure_kind="agent_reflection")
+                if ctx.event_cb:
+                    ctx.event_cb({"type": "self_improve_updated"})
+                return {"ok": True, "episode": ep}
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        reg.register("record_lesson", "Mémorise une leçon anti-récidive pour éviter de refaire la même erreur.", "trigger_text: str, lesson: str, domain?: str", record_lesson)
+
+    def _run_coro_sync(coro):
+        import asyncio
+        import concurrent.futures
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+
+    if ctx.web_studio is not None:
+        studio = ctx.web_studio
+
+        def design_web_page(prompt: str, project: str | None = None) -> dict:
+            try:
+                proj = _run_coro_sync(studio.generate_or_improve(prompt, slug=project))
+                if ctx.event_cb:
+                    ctx.event_cb({"type": "self_improve_updated"})
+                return {"ok": True, "project": proj}
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        reg.register("design_web_page", "Crée ou améliore une page/site web moderne dans le Studio Web sandboxé.", "prompt: str, project?: str", design_web_page)
+
+    if ctx.self_improve is not None:
+        si = ctx.self_improve
+
+        def propose_self_improvement(prompt: str, target_files: list[str] | None = None) -> dict:
+            try:
+                prop = _run_coro_sync(si.propose(prompt, target_files=target_files))
+                if ctx.event_cb:
+                    ctx.event_cb({"type": "self_improve_updated", "proposal_id": prop.get("id")})
+                return {
+                    "ok": True,
+                    "proposal_id": prop.get("id"),
+                    "status": prop.get("status"),
+                    "files": prop.get("files"),
+                    "note": "Proposition prête dans 04 Évolution ; validation humaine requise.",
+                }
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+
+        reg.register("propose_self_improvement", "Prépare et teste un patch de code en worktree isolé (sans l'appliquer).", "prompt: str, target_files?: [str]", propose_self_improvement)
     return reg

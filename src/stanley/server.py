@@ -21,6 +21,7 @@ from . import __version__
 from .agent.loop import StanleyAgent
 from .agent.proactive import ProactiveController
 from .agent.tools import AgentContext, build_tool_registry
+from .audio.lexicon import VoiceLexicon
 from .audio.voice_id import VoiceIdentityService
 from .audio.voice_service import VoiceService
 from .brain.assistant import Assistant
@@ -58,8 +59,11 @@ from .screen.observer import ScreenObservationError, ScreenObserver
 from .security.consent import ConsentManager
 from .security.credentials import CredentialVault
 from .security.journal import ActionJournal
+from .learning import GoldenSuite, LearningEngine
 from .self_improve import SelfImproveEngine, SelfImproveError, request_restart
 from .services.briefing import BriefingService
+from .skills import RoutineStore, SkillError, SkillStore
+from .web_studio import WebStudio, WebStudioError
 from .services.email_service import EmailError, EmailService, GoogleOAuth
 from .services.files_service import FilesError, FilesService
 from .services.google_calendar import CalendarError, GoogleCalendarService
@@ -161,12 +165,24 @@ class AppRuntime:
         self.pc = PCControlService(lambda: self.settings, self.journal)
         self.voice_id = VoiceIdentityService(DATA_DIR / "voice_id.db", lambda: self.settings, self.consent, self.journal)
         self.blender = BlenderBridgeClient(lambda: self.settings, self.vault, self.journal)
+        self.voice_lexicon = VoiceLexicon(DATA_DIR / "voice_lexicon.json")
+        self.skill_store = SkillStore(DATA_DIR / "skills")
+        self.routine_store = RoutineStore(DATA_DIR / "routines.json")
+        self.golden_suite = GoldenSuite(DATA_DIR / "golden_cases.json")
+        self.learning = LearningEngine(DATA_DIR / "learning.db")
+        self.web_studio = WebStudio(
+            DATA_DIR / "web_projects",
+            llm_chat=chat_with_fallback,
+            skill_store=self.skill_store,
+        )
         self.self_improve = SelfImproveEngine(
             ROOT_DIR,
             DATA_DIR / "self_improve",
             llm_chat=chat_with_fallback,
             journal=self.journal,
             settings_provider=lambda: self.settings,
+            skill_store=self.skill_store,
+            golden_suite=self.golden_suite,
         )
         self.vision_active = VisionActive(
             bus=self.bus,
@@ -195,6 +211,13 @@ class AppRuntime:
             scene=self.scene,
             scene_library=self.scene_library,
             generator=self.generator,
+            skill_store=self.skill_store,
+            routine_store=self.routine_store,
+            voice_lexicon=self.voice_lexicon,
+            learning=self.learning,
+            golden_suite=self.golden_suite,
+            self_improve=self.self_improve,
+            web_studio=self.web_studio,
         )
         self.tools = build_tool_registry(self.tool_ctx)
         self.agent = StanleyAgent(
@@ -204,6 +227,9 @@ class AppRuntime:
             logger=self.logger,
             is_cancelled=self.tool_ctx.cancel_event.is_set,
             event_cb=self.bus.publish,
+            skill_store=self.skill_store,
+            learning=self.learning,
+            self_improve=self.self_improve,
         )
         self.assistant = Assistant(
             self.store,
@@ -230,9 +256,23 @@ class AppRuntime:
             consent=self.consent,
             generator=self.generator,
             self_improve=self.self_improve,
+            skill_store=self.skill_store,
+            routine_store=self.routine_store,
+            voice_lexicon=self.voice_lexicon,
+            learning=self.learning,
+            golden_suite=self.golden_suite,
+            web_studio=self.web_studio,
             settings_provider=lambda: self.settings,
         )
-        self.voice = VoiceService(self.settings_provider, self.bus, self.store, self.assistant, logger=self.logger)
+        self.voice = VoiceService(
+            self.settings_provider,
+            self.bus,
+            self.store,
+            self.assistant,
+            logger=self.logger,
+            lexicon=self.voice_lexicon,
+        )
+        self._chat_lock = asyncio.Lock()
         self._wire_voice_identity()
         self.proactive = ProactiveController(
             bus=self.bus,
@@ -327,7 +367,15 @@ class AppRuntime:
     def restart_voice(self) -> None:
         """Reconstruit le service vocal (nouveau micro, voix, wake word…)."""
         self.voice.stop()
-        self.voice = VoiceService(self.settings_provider, self.bus, self.store, self.assistant, logger=self.logger)
+        self.voice = VoiceService(
+            self.settings_provider,
+            self.bus,
+            self.store,
+            self.assistant,
+            logger=self.logger,
+            lexicon=self.voice_lexicon,
+        )
+        self._chat_lock = asyncio.Lock()
         self._wire_voice_identity()
         self.voice.start()
 
@@ -351,13 +399,14 @@ class AppRuntime:
                 self.logger.debug("Lecture vocale proactive impossible", exc_info=True)
 
     async def handle_chat(self, text: str, source: str = "text") -> None:
-        """Passe un texte à l'assistant, puis le fait parler si activé."""
-        self._note_activity()
-        reply = await self.assistant.handle_text(text, source=source)
-        if self.settings.audio.tts_enabled and self.settings.audio.voice_answers and reply.text:
+        """Passe un texte à l'assistant (sérialisé), puis le fait parler si activé."""
+        async with self._chat_lock:
             self._note_activity()
-            await self.voice.speak_reply(reply.text)
-        self._note_activity()
+            reply = await self.assistant.handle_text(text, source=source)
+            if self.settings.audio.tts_enabled and self.settings.audio.voice_answers and reply.text:
+                self._note_activity()
+                await self.voice.speak_reply(reply.text)
+            self._note_activity()
 
     def emergency_stop(self, reason: str = "user") -> dict:
         """Arrêt d'urgence : stoppe modes/actions, vide les ordres, LED erreur."""
@@ -1745,7 +1794,7 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
             updates["enabled"] = bool(payload["enabled"])
         if "tier" in payload:
             tier = str(payload["tier"]).strip().lower()
-            if tier not in ("safe", "extended"):
+            if tier not in ("safe", "extended", "full"):
                 return JSONResponse({"ok": False, "error": "niveau_invalide"}, status_code=400)
             updates["tier"] = tier
         if updates:
@@ -1807,6 +1856,348 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
     async def api_self_improve_restart() -> JSONResponse:
         asyncio.get_running_loop().call_later(0.4, request_restart)
         return JSONResponse({"ok": True, "restarting": True})
+
+    @app.get("/api/self-improve/failures")
+    def api_self_improve_failures() -> JSONResponse:
+        return JSONResponse({"failures": runtime.self_improve.recent_failures()})
+
+    @app.post("/api/self-improve/fix-last-failure")
+    async def api_self_improve_fix_last(payload: dict | None = None) -> JSONResponse:
+        fid = (payload or {}).get("failure_id")
+        try:
+            prop = await runtime.self_improve.propose_fix_last_failure(str(fid) if fid else None)
+            runtime.bus.publish({"type": "self_improve_updated", "proposal_id": prop["id"]})
+            return JSONResponse({"ok": True, "proposal": prop})
+        except SelfImproveError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    # ---------------------------------------- phase 2+ : apprentissage continu
+    @app.get("/api/learning/summary")
+    def api_learning_summary() -> JSONResponse:
+        return JSONResponse({**runtime.learning.summary(), "golden_count": len(runtime.golden_suite.list_cases())})
+
+    @app.post("/api/learning/episodes")
+    def api_learning_add_episode(payload: dict) -> JSONResponse:
+        try:
+            ep = runtime.learning.record_episode(
+                str(payload.get("trigger_text") or payload.get("lesson") or ""),
+                str(payload.get("lesson") or ""),
+                domain=payload.get("domain") or None,
+                failure_kind="manual",
+                pinned=bool(payload.get("pinned", True)),
+            )
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "episode": ep})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/learning/episodes/{episode_id}/pin")
+    def api_learning_pin_episode(episode_id: int, payload: dict | None = None) -> JSONResponse:
+        pinned = bool((payload or {}).get("pinned", True))
+        ok = runtime.learning.pin_episode(episode_id, pinned=pinned)
+        if not ok:
+            return JSONResponse({"ok": False, "error": "episode_introuvable"}, status_code=404)
+        runtime.bus.publish({"type": "self_improve_updated"})
+        return JSONResponse({"ok": True})
+
+    @app.delete("/api/learning/episodes/{episode_id}")
+    def api_learning_delete_episode(episode_id: int) -> JSONResponse:
+        ok = runtime.learning.delete_episode(episode_id)
+        if not ok:
+            return JSONResponse({"ok": False, "error": "episode_introuvable"}, status_code=404)
+        runtime.bus.publish({"type": "self_improve_updated"})
+        return JSONResponse({"ok": True})
+
+    @app.post("/api/learning/consolidate")
+    def api_learning_consolidate() -> JSONResponse:
+        rep = runtime.learning.consolidate(runtime.skill_store)
+        runtime.bus.publish({"type": "self_improve_updated"})
+        return JSONResponse(rep)
+
+    @app.get("/api/learning/golden")
+    def api_learning_golden_list() -> JSONResponse:
+        return JSONResponse({"cases": runtime.golden_suite.list_cases()})
+
+    @app.post("/api/learning/golden")
+    def api_learning_golden_add(payload: dict) -> JSONResponse:
+        try:
+            case = runtime.golden_suite.add_case(
+                str(payload.get("input_text", "")),
+                domain=str(payload.get("domain", "general")),
+                expected_action=payload.get("expected_action") or None,
+                expected_tool=payload.get("expected_tool") or None,
+                forbidden_tool=payload.get("forbidden_tool") or None,
+                note=str(payload.get("note", "")),
+            )
+            return JSONResponse({"ok": True, "case": case})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.delete("/api/learning/golden/{case_id}")
+    def api_learning_golden_delete(case_id: str) -> JSONResponse:
+        ok = runtime.golden_suite.delete_case(case_id)
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
+
+    # ---------------------------------------------- phase 2+ : skills & routines
+    @app.get("/api/skills")
+    def api_skills_list() -> JSONResponse:
+        return JSONResponse({"skills": runtime.skill_store.list_skills()})
+
+    @app.get("/api/skills/{slug}")
+    def api_skills_get(slug: str) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.skill_store.get_skill(slug))
+        except SkillError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+
+    @app.post("/api/skills")
+    def api_skills_save(payload: dict) -> JSONResponse:
+        try:
+            saved = runtime.skill_store.save_skill(
+                str(payload.get("name", "")),
+                payload.get("triggers", ""),
+                str(payload.get("instructions", "")),
+                slug=payload.get("slug") or None,
+                enabled=bool(payload.get("enabled", True)),
+                scope=str(payload.get("scope", "all")),
+            )
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "skill": saved})
+        except SkillError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/skills/generate")
+    async def api_skills_generate(payload: dict) -> JSONResponse:
+        goal = str(payload.get("prompt", "")).strip()
+        slug = str(payload.get("slug", "")).strip() or None
+        if len(goal) < 4:
+            return JSONResponse({"ok": False, "error": "demande_trop_courte"}, status_code=400)
+        existing_block = ""
+        existing_enabled = True
+        existing_scope = "all"
+        if slug:
+            try:
+                cur = runtime.skill_store.get_skill(slug)
+                existing_block = f"\nSkill actuel ({cur['name']}) :\n{cur['instructions']}"
+                existing_enabled = bool(cur.get("enabled", True))
+                existing_scope = str(cur.get("scope") or "all")
+            except SkillError:
+                pass
+        sys_msg = (
+            "Génère ou améliore un skill Markdown pour Stanley. Réponds UNIQUEMENT en JSON : "
+            '{"name": "...", "triggers": "mot1, mot2, ...", "instructions": "# Titre\\n- règle..."}'
+        )
+        try:
+            reply = await chat_with_fallback(
+                [
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": f"Objectif : {goal}{existing_block}"},
+                ],
+                temperature=0.2,
+                max_tokens=1500,
+            )
+            raw = reply.text if hasattr(reply, "text") else str(reply)
+            m = re.search(r"\{.*\}", raw, re.S)
+            if not m:
+                return JSONResponse({"ok": False, "error": "reponse_ia_invalide"}, status_code=400)
+            parsed = json.loads(m.group(0))
+            name = str(parsed.get("name") or slug or goal[:32])
+            triggers = parsed.get("triggers") or ""
+            instructions = str(parsed.get("instructions") or "")
+            from .skills.store import _slugify as _skill_slugify
+
+            eff_slug = _skill_slugify(slug or name)
+            check = runtime.skill_store.shadow_check(
+                eff_slug, instructions, runtime.golden_suite.list_cases()
+            )
+            if not check["ok"]:
+                return JSONResponse({"ok": False, "error": "shadow_check_echoue", "check": check}, status_code=400)
+            saved = runtime.skill_store.save_skill(
+                name,
+                triggers,
+                instructions,
+                slug=slug,
+                enabled=existing_enabled,
+                scope=existing_scope,
+            )
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "skill": saved, "check": check})
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/skills/{slug}/toggle")
+    def api_skills_toggle(slug: str, payload: dict) -> JSONResponse:
+        try:
+            saved = runtime.skill_store.set_enabled(slug, bool(payload.get("enabled", True)))
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "skill": saved})
+        except SkillError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/skills/{slug}/rollback")
+    def api_skills_rollback(slug: str) -> JSONResponse:
+        try:
+            saved = runtime.skill_store.rollback_skill(slug)
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "skill": saved})
+        except SkillError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.delete("/api/skills/{slug}")
+    def api_skills_delete(slug: str) -> JSONResponse:
+        try:
+            ok = runtime.skill_store.delete_skill(slug)
+            return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
+        except SkillError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.get("/api/routines")
+    def api_routines_list() -> JSONResponse:
+        return JSONResponse({"routines": runtime.routine_store.list_routines()})
+
+    @app.post("/api/routines")
+    def api_routines_save(payload: dict) -> JSONResponse:
+        try:
+            steps = payload.get("steps") or []
+            if isinstance(steps, str):
+                steps = [s.strip() for s in re.split(r"[;\n]+", steps) if s.strip()]
+            saved = runtime.routine_store.save_routine(
+                str(payload.get("trigger", "")), steps, name=payload.get("name") or None
+            )
+            return JSONResponse({"ok": True, "routine": saved})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.delete("/api/routines/{routine_id}")
+    def api_routines_delete(routine_id: str) -> JSONResponse:
+        ok = runtime.routine_store.delete_routine(routine_id)
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
+
+    @app.get("/api/recipes-3d")
+    def api_recipes3d_list() -> JSONResponse:
+        return JSONResponse({"recipes": runtime.routine_store.list_recipes()})
+
+    @app.post("/api/recipes-3d")
+    def api_recipes3d_save(payload: dict) -> JSONResponse:
+        try:
+            rec = runtime.routine_store.save_recipe(
+                str(payload.get("name", "")),
+                str(payload.get("english_prompt", "")),
+                scale=float(payload.get("scale", 1.0) or 1.0),
+                color=payload.get("color") or None,
+                lighting=payload.get("lighting") or None,
+            )
+            return JSONResponse({"ok": True, "recipe": rec})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.delete("/api/recipes-3d/{recipe_id}")
+    def api_recipes3d_delete(recipe_id: str) -> JSONResponse:
+        ok = runtime.routine_store.delete_recipe(recipe_id)
+        return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
+
+    # ---------------------------------------------- phase 2+ : lexique vocal
+    @app.get("/api/voice/lexicon")
+    def api_voice_lexicon() -> JSONResponse:
+        return JSONResponse(runtime.voice_lexicon.snapshot())
+
+    @app.post("/api/voice/lexicon/word")
+    def api_voice_lexicon_add_word(payload: dict) -> JSONResponse:
+        try:
+            vocab = runtime.voice_lexicon.add_word(str(payload.get("word", "")))
+            return JSONResponse({"ok": True, "vocabulary": vocab})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.delete("/api/voice/lexicon/word")
+    def api_voice_lexicon_del_word(word: str = "", payload: dict | None = None) -> JSONResponse:
+        target = word or str((payload or {}).get("word", ""))
+        vocab = runtime.voice_lexicon.remove_word(target)
+        return JSONResponse({"ok": True, "vocabulary": vocab})
+
+    @app.post("/api/voice/lexicon/replace")
+    def api_voice_lexicon_add_replace(payload: dict) -> JSONResponse:
+        try:
+            heard = str(payload.get("heard", ""))
+            meant = str(payload.get("meant", ""))
+            repl = runtime.voice_lexicon.set_replacement(heard, meant)
+            runtime.learning.record_episode(
+                heard, f"Comprendre « {meant} » au lieu de « {heard} »", domain="voice", failure_kind="voice_correction"
+            )
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "replacements": repl})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.delete("/api/voice/lexicon/replace")
+    def api_voice_lexicon_del_replace(heard: str = "", payload: dict | None = None) -> JSONResponse:
+        target = heard or str((payload or {}).get("heard", ""))
+        repl = runtime.voice_lexicon.remove_replacement(target)
+        return JSONResponse({"ok": True, "replacements": repl})
+
+    # ---------------------------------------------- phase 2+ : studio web
+    @app.get("/api/web-studio/projects")
+    def api_web_studio_list() -> JSONResponse:
+        return JSONResponse({"projects": runtime.web_studio.list_projects()})
+
+    @app.get("/api/web-studio/projects/{slug}")
+    def api_web_studio_get(slug: str) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.web_studio.get_project(slug))
+        except WebStudioError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+
+    @app.post("/api/web-studio/generate")
+    async def api_web_studio_generate(payload: dict) -> JSONResponse:
+        try:
+            proj = await runtime.web_studio.generate_or_improve(
+                str(payload.get("prompt", "")),
+                slug=payload.get("slug") or None,
+                name=payload.get("name") or None,
+            )
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "project": proj})
+        except WebStudioError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/web-studio/{slug}/rollback")
+    def api_web_studio_rollback(slug: str) -> JSONResponse:
+        try:
+            proj = runtime.web_studio.rollback_project(slug)
+            runtime.bus.publish({"type": "self_improve_updated"})
+            return JSONResponse({"ok": True, "project": proj})
+        except WebStudioError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.get("/api/web-studio/{slug}/export.zip")
+    def api_web_studio_export(slug: str) -> Response:
+        try:
+            blob = runtime.web_studio.export_zip_bytes(slug)
+            return Response(
+                content=blob,
+                media_type="application/zip",
+                headers={"Content-Disposition": f'attachment; filename="{slug}.zip"'},
+            )
+        except WebStudioError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+
+    @app.get("/preview/web/{slug}/{subpath:path}")
+    def preview_web_file(slug: str, subpath: str = "index.html") -> Response:
+        try:
+            target = runtime.web_studio.resolve_preview_file(slug, subpath or "index.html")
+        except WebStudioError:
+            return JSONResponse({"ok": False, "error": "introuvable"}, status_code=404)
+        return FileResponse(
+            target,
+            headers={
+                "Content-Security-Policy": (
+                    "sandbox allow-scripts; "
+                    "default-src 'self' 'unsafe-inline' data: blob:; "
+                    "connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/api/camera/preview.mjpeg")
     async def api_preview() -> Response:
@@ -1874,11 +2265,12 @@ def create_app(runtime: AppRuntime | None = None) -> FastAPI:
                             text = str(msg.get("text", "")).strip()
                             if text:
                                 async def _consume_stream(prompt_text: str) -> None:
-                                    try:
-                                        async for _ in runtime.assistant.stream_response(prompt_text, source="text"):
-                                            pass
-                                    except Exception:
-                                        runtime.logger.warning("Flux de réponse interrompu", exc_info=True)
+                                    async with runtime._chat_lock:
+                                        try:
+                                            async for _ in runtime.assistant.stream_response(prompt_text, source="text"):
+                                                pass
+                                        except Exception:
+                                            runtime.logger.warning("Flux de réponse interrompu", exc_info=True)
 
                                 asyncio.get_running_loop().create_task(_consume_stream(text))
                         elif mtype == "voice_interrupt":

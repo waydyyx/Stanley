@@ -322,7 +322,7 @@ class SelfImproveSettings(BaseModel):
     """Auto-amélioration encadrée (worktree isolé, allowlist/denylist, rollback)."""
 
     enabled: bool = True
-    tier: Literal["safe", "extended"] = "safe"
+    tier: Literal["safe", "extended", "full"] = "safe"
 
 
 class Settings(BaseModel):

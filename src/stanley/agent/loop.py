@@ -163,6 +163,9 @@ class StanleyAgent:
         logger: logging.Logger | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         event_cb: Callable[[dict], None] | None = None,
+        skill_store: Any | None = None,
+        learning: Any | None = None,
+        self_improve: Any | None = None,
     ) -> None:
         self.registry = registry
         self.ctx: AgentContext = registry.ctx
@@ -171,6 +174,9 @@ class StanleyAgent:
         self.log = logger or logging.getLogger("stanley.agent")
         self.is_cancelled = is_cancelled or self.ctx.cancel_event.is_set
         self.event_cb = event_cb
+        self.skill_store = skill_store
+        self.learning = learning
+        self.self_improve = self_improve
 
     # ------------------------------------------------------------ prompt
     def _system_prompt(self, mode: str, extra: str = "") -> str:
@@ -205,7 +211,7 @@ class StanleyAgent:
             "- Ne dis jamais que l'utilisateur est bien centré si look_at_user renvoie ok=False ou centered=False.\n"
             "- Ne recopie jamais un message [Résultat outil ...] dans ta réponse.\n"
             "- Pour éclairer la scène 3D (lumière, lampe, éclairage, soleil éclairant), utilise add_light/update_light, pas une simple sphère.\n"
-            "- Pour créer un modèle 3D détaillé (objet, décor, paysage, bâtiment, créature), utilise TOUJOURS generate_3d_model (ComfyUI TRELLIS.2) avec un prompt anglais descriptif ; n'utilise create_procedural_model que pour un croquis rapide ou si generate_3d_model échoue.\n"
+            "- Pour créer un modèle 3D détaillé (objet, décor, paysage, bâtiment, créature), utilise TOUJOURS generate_3d_model (ComfyUI TRELLIS.2) avec un prompt anglais descriptif au style anime/manga cel-shaded (Blue Protocol: Star Resonance en priorité, Wuthering Waves, Genshin Impact) sauf si l'utilisateur demande réaliste ; n'utilise create_procedural_model que pour un croquis rapide ou si generate_3d_model échoue.\n"
             "- Pour une remarque spontanée, évite le bavardage inutile et les répétitions.\n"
         )
         if mode == "chat":
@@ -228,7 +234,79 @@ class StanleyAgent:
         system_extra: str = "",
     ) -> AgentResult:
         cfg = _cfg_from(self.settings_provider())
-        messages: list[dict[str, str]] = [{"role": "system", "content": self._system_prompt(mode, system_extra)}]
+        domain = "dialogue"
+        applied_ep_ids: list[int] = []
+        dynamic_parts: list[str] = [system_extra] if system_extra else []
+        if self.learning is not None:
+            try:
+                from ..learning.engine import infer_domain
+
+                domain = infer_domain(user_text)
+            except Exception:
+                domain = "dialogue"
+        if mode == "chat" and self.skill_store is not None:
+            try:
+                skill_block = self.skill_store.match_prompt_block(user_text)
+                if skill_block:
+                    dynamic_parts.append(skill_block)
+            except Exception:
+                pass
+        if mode == "chat" and self.learning is not None:
+            try:
+                lessons_block, applied_ep_ids = self.learning.recall_lessons(user_text, domain=domain)
+                if lessons_block:
+                    dynamic_parts.append(lessons_block)
+            except Exception:
+                pass
+
+        async def _call_llm(msgs: list[dict[str, str]]) -> Any:
+            if self.learning is not None:
+                try:
+                    if self.learning.has_provider_stats(domain):
+                        raw_src = self.settings_provider()
+                        ai_cfg = getattr(raw_src, "ai", None)
+                        base_order = list(getattr(ai_cfg, "provider_order", None) or []) or None
+                        order = self.learning.recommended_provider_order(domain, base_order=base_order)
+                        return await self.llm_chat(msgs, provider_order=order, logger=self.log)
+                except TypeError:
+                    pass
+                except Exception:
+                    pass
+            return await self.llm_chat(msgs, logger=self.log)
+
+        def _finalize(res: AgentResult) -> AgentResult:
+            failed = [tc for tc in res.tool_calls if not tc.get("ok")]
+            ok_turn = (
+                len(failed) == 0
+                and not res.data.get("leaked_tool_result")
+                and not res.data.get("tool_limit_reached")
+            )
+            if self.learning is not None:
+                try:
+                    if len(failed) >= 2:
+                        self.learning.record_episode(
+                            user_text,
+                            f"Éviter l'échec répété de {failed[-1]['name']} ({failed[-1].get('error')})",
+                            domain=domain,
+                            failure_kind="tool_double_error",
+                        )
+                    if res.provider:
+                        self.learning.record_provider_outcome(
+                            res.provider,
+                            domain,
+                            ok=ok_turn,
+                            latency_ms=res.latency_ms,
+                        )
+                except Exception:
+                    pass
+            res.data.setdefault("domain", domain)
+            if applied_ep_ids:
+                res.data["applied_episode_ids"] = applied_ep_ids
+            return res
+
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": self._system_prompt(mode, "\n\n".join(dynamic_parts))}
+        ]
         for item in history or []:
             role = item.get("role")
             content = item.get("content")
@@ -242,14 +320,16 @@ class StanleyAgent:
 
         # Agent désactivé : conversation LLM simple, aucun outil.
         if not cfg.enabled:
-            reply = await self.llm_chat(messages, logger=self.log)
+            reply = await _call_llm(messages)
             last_provider, last_model = getattr(reply, "provider", None), getattr(reply, "model", None)
-            return AgentResult(
-                text=str(getattr(reply, "text", "") or "").strip() or "Je n'ai rien à dire, bizarre.",
-                provider=last_provider,
-                model=last_model,
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                steps=1,
+            return _finalize(
+                AgentResult(
+                    text=str(getattr(reply, "text", "") or "").strip() or "Je n'ai rien à dire, bizarre.",
+                    provider=last_provider,
+                    model=last_model,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    steps=1,
+                )
             )
 
         limit = cfg.max_tool_steps if max_tool_calls is None else int(max_tool_calls)
@@ -261,7 +341,7 @@ class StanleyAgent:
         for _ in range(limit + 2):
             if self.is_cancelled():
                 return self._interrupted(t0, last_provider, last_model, steps, tool_calls)
-            reply = await self.llm_chat(messages, logger=self.log)
+            reply = await _call_llm(messages)
             steps += 1
             last_provider = getattr(reply, "provider", last_provider)
             last_model = getattr(reply, "model", last_model)
@@ -285,35 +365,41 @@ class StanleyAgent:
                             }
                         )
                         continue
-                    return AgentResult(
-                        text="Je n'ai pas réussi à exécuter correctement l'action demandée. Peux-tu reformuler ?",
+                    return _finalize(
+                        AgentResult(
+                            text="Je n'ai pas réussi à exécuter correctement l'action demandée. Peux-tu reformuler ?",
+                            provider=last_provider,
+                            model=last_model,
+                            latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                            steps=steps,
+                            tool_calls=tool_calls,
+                            data={"mode": mode, "leaked_tool_result": True},
+                        )
+                    )
+                return _finalize(
+                    AgentResult(
+                        text=say.strip() or "Je n'ai rien à dire, bizarre.",
                         provider=last_provider,
                         model=last_model,
                         latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         steps=steps,
                         tool_calls=tool_calls,
-                        data={"mode": mode, "leaked_tool_result": True},
+                        data={"mode": mode},
                     )
-                return AgentResult(
-                    text=say.strip() or "Je n'ai rien à dire, bizarre.",
-                    provider=last_provider,
-                    model=last_model,
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                    steps=steps,
-                    tool_calls=tool_calls,
-                    data={"mode": mode},
                 )
 
             if len(tool_calls) >= limit:
                 final = say.strip() or "J'ai atteint la limite d'actions ; je m'arrête là."
-                return AgentResult(
-                    text=final,
-                    provider=last_provider,
-                    model=last_model,
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                    steps=steps,
-                    tool_calls=tool_calls,
-                    data={"mode": mode, "tool_limit_reached": True, "requested_tool": tool},
+                return _finalize(
+                    AgentResult(
+                        text=final,
+                        provider=last_provider,
+                        model=last_model,
+                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        steps=steps,
+                        tool_calls=tool_calls,
+                        data={"mode": mode, "tool_limit_reached": True, "requested_tool": tool},
+                    )
                 )
 
             if self.is_cancelled():
@@ -333,6 +419,16 @@ class StanleyAgent:
                 "duration_ms": round((time.perf_counter() - tool_start) * 1000.0, 1),
             }
             tool_calls.append(record)
+            if not record["ok"] and self.self_improve is not None:
+                try:
+                    self.self_improve.record_failure(
+                        "agent_tool",
+                        str(record["error"] or "echec_outil"),
+                        user_text=user_text,
+                        tool=tool,
+                    )
+                except Exception:
+                    pass
             self.log.info("Outil agent %s(%s) → ok=%s", tool, args, record["ok"])
             if self.event_cb is not None:
                 try:
@@ -361,14 +457,16 @@ class StanleyAgent:
                 }
             )
 
-        return AgentResult(
-            text="Je n'ai pas réussi à conclure dans le nombre d'actions prévu.",
-            provider=last_provider,
-            model=last_model,
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-            steps=steps,
-            tool_calls=tool_calls,
-            data={"mode": mode, "tool_limit_reached": True},
+        return _finalize(
+            AgentResult(
+                text="Je n'ai pas réussi à conclure dans le nombre d'actions prévu.",
+                provider=last_provider,
+                model=last_model,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                steps=steps,
+                tool_calls=tool_calls,
+                data={"mode": mode, "tool_limit_reached": True},
+            )
         )
 
     def _interrupted(

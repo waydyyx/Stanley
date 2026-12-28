@@ -139,3 +139,14 @@ def test_audio_envelope_tts_normalisee():
     assert all(0.0 <= v <= 1.0 for v in env)
     assert audio_envelope(np.zeros(0, dtype=np.float32), rate) == []
     assert audio_envelope(np.zeros(64, dtype=np.float32), rate) == [0.0]
+
+
+def test_wake_strict_mode_and_unk_and_tts_lock():
+    from stanley.audio.tts import PiperTTS
+    from stanley.audio.wakeword import _VOSK_WAKE_GRAMMAR
+
+    assert "[unk]" in _VOSK_WAKE_GRAMMAR
+    assert text_contains_wake("stan", allow_partial=False) is False
+    assert text_contains_wake("stanley", allow_partial=False) is True
+    assert text_contains_wake("salut stan ley", allow_partial=False) is True
+    assert hasattr(PiperTTS(), "_speak_lock")

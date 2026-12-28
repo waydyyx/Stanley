@@ -383,6 +383,7 @@ function showPage(id: string): void {
   });
   setMenuOpen(false);
   stage.classList.toggle("page-open", currentPage !== null);
+  backgroundHandle?.setPaused(true);
   wsSend({ type: "menu_close" });
   logEvent(`MENU : ${id}`, "sel");
 
@@ -433,6 +434,7 @@ function hidePage(): void {
   document.querySelectorAll<HTMLElement>(".page").forEach((p) => p.classList.add("hidden"));
   currentPage = null;
   stage.classList.remove("page-open");
+  backgroundHandle?.setPaused(false);
   document.querySelectorAll<HTMLButtonElement>(".primary-nav-link").forEach((link) => {
     link.classList.remove("active");
     link.removeAttribute("aria-current");
@@ -1524,6 +1526,24 @@ function bindScene3DToolbar() {
   });
   el("btn-scene-frame")?.addEventListener("click", () => scene3dMod?.frameSelection());
   el("btn-scene-view-reset")?.addEventListener("click", () => scene3dMod?.resetView());
+  const animeBtn = el("btn-scene-anime-style");
+  let animeStyleOn = true;
+  animeBtn?.addEventListener("click", () => {
+    animeStyleOn = !animeStyleOn;
+    animeBtn.classList.toggle("active", animeStyleOn);
+    animeBtn.setAttribute("aria-pressed", String(animeStyleOn));
+    animeBtn.textContent = animeStyleOn ? "Style: Anime" : "Style: PBR";
+    scene3dMod?.setAnimeStyle?.(animeStyleOn);
+  });
+  const snapBtn = el("btn-scene-snap");
+  let snapOn = true;
+  snapBtn?.addEventListener("click", () => {
+    snapOn = !snapOn;
+    snapBtn.classList.toggle("active", snapOn);
+    snapBtn.setAttribute("aria-pressed", String(snapOn));
+    snapBtn.textContent = snapOn ? "Aimant: ON" : "Aimant: OFF";
+    scene3dMod?.setSnapEnabled?.(snapOn);
+  });
   const primBtns = document.querySelectorAll<HTMLElement>(".prim-btn");
   for (const b of primBtns) {
     b.addEventListener("click", async () => {

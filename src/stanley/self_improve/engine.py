@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,9 +21,7 @@ from typing import Any
 
 from ..config import DATA_DIR, ROOT_DIR
 from .policy import (
-    ALLOW_EXTENDED_PREFIXES,
     ALLOW_SAFE_EXACT,
-    ALLOW_SAFE_PREFIXES,
     DENY_EXACT,
     DENY_PREFIXES,
     MAX_DIFF_LINES,
@@ -29,13 +29,14 @@ from .policy import (
     contains_secret,
     list_allowlisted_files,
     normalize_rel_path,
+    prefixes_for_tier,
     validate_rel_path,
 )
 
 logger = logging.getLogger("stanley.self_improve")
 
 _RE_PROPOSAL_ID = re.compile(r"^[A-Za-z0-9_-]{4,48}$")
-_RE_FENCE_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
+_RE_FENCE_JSON = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 
 _MAX_CONTEXT_FILES = 4
 _MAX_FILE_CHARS = 18_000
@@ -127,6 +128,8 @@ class SelfImproveEngine:
         settings_provider: Callable[[], Any] | None = None,
         verify_runner: Callable[[Path, list[str]], tuple[bool, str]] | None = None,
         ui_builder: Callable[[Path], tuple[bool, str]] | None = None,
+        skill_store: Any | None = None,
+        golden_suite: Any | None = None,
     ) -> None:
         self.repo_root = Path(repo_root)
         self.storage_dir = Path(storage_dir) if storage_dir is not None else DATA_DIR / "self_improve"
@@ -137,9 +140,70 @@ class SelfImproveEngine:
         self._settings_provider = settings_provider
         self._verify_runner = verify_runner
         self._ui_builder = ui_builder
+        self._skill_store = skill_store
+        self._golden_suite = golden_suite
+        self._failures: deque[dict[str, Any]] = deque(maxlen=20)
         self._lock = threading.Lock()
         self._proposals_dir.mkdir(parents=True, exist_ok=True)
         self._worktrees_dir.mkdir(parents=True, exist_ok=True)
+
+    # --------------------------------------------------------------- erreurs RAM
+    def record_failure(
+        self,
+        source: str,
+        error: str,
+        *,
+        user_text: str = "",
+        tool: str = "",
+        hint_file: str = "",
+    ) -> dict[str, Any]:
+        clean_err = str(error or "erreur_inconnue").strip()[:300]
+        clean_user = str(user_text or "").strip()[:200]
+        if contains_secret(clean_err):
+            clean_err = "erreur_masquee_secret"
+        if contains_secret(clean_user):
+            clean_user = ""
+        entry = {
+            "id": f"err-{int(time.time() * 1000) % 100000000}",
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "source": str(source or "runtime")[:40],
+            "tool": str(tool or "")[:60],
+            "error": clean_err,
+            "user_text": clean_user,
+            "hint_file": normalize_rel_path(hint_file) if hint_file else "",
+        }
+        with self._lock:
+            self._failures.appendleft(entry)
+        return dict(entry)
+
+    def recent_failures(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(item) for item in self._failures]
+
+    async def propose_fix_last_failure(self, failure_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if not self._failures:
+                raise SelfImproveError("aucune_erreur_recente")
+            if failure_id:
+                target = next((f for f in self._failures if f.get("id") == failure_id), None)
+                if target is None:
+                    raise SelfImproveError("erreur_introuvable")
+            else:
+                target = self._failures[0]
+        _, default_tier = self._cfg()
+        targets: list[str] | None = None
+        hint = str(target.get("hint_file") or "")
+        if hint:
+            ok, _ = validate_rel_path(hint, tier=default_tier, root=self.repo_root)
+            if ok:
+                targets = [hint]
+        prompt = (
+            f"Corrige l'erreur suivante ({target['source']}"
+            + (f", outil {target['tool']}" if target.get("tool") else "")
+            + f") : {target['error']}."
+            + (f" Contexte utilisateur : {target['user_text']}" if target.get("user_text") else "")
+        )
+        return await self.propose(prompt, target_files=targets, tier=default_tier)
 
     # --------------------------------------------------------------- config/git
     def _cfg(self) -> tuple[bool, str]:
@@ -151,7 +215,7 @@ class SelfImproveEngine:
             if si is None:
                 return True, "safe"
             tier = str(getattr(si, "tier", "safe"))
-            if tier not in ("safe", "extended"):
+            if tier not in ("safe", "extended", "full"):
                 tier = "safe"
             return bool(getattr(si, "enabled", True)), tier
         except Exception:
@@ -216,7 +280,7 @@ class SelfImproveEngine:
                 except Exception:
                     continue
 
-        prefixes = ALLOW_EXTENDED_PREFIXES if tier == "extended" else ALLOW_SAFE_PREFIXES
+        prefixes = prefixes_for_tier(tier)
         return {
             "enabled": enabled,
             "tier": tier,
@@ -225,6 +289,7 @@ class SelfImproveEngine:
             "allowlist": {"exact": sorted(ALLOW_SAFE_EXACT), "prefixes": list(prefixes)},
             "denylist": {"exact": sorted(DENY_EXACT), "prefixes": list(DENY_PREFIXES)},
             "pending_boot": read_pending_boot(self.storage_dir),
+            "recent_failures": self.recent_failures(),
             "proposals": proposals,
         }
 
@@ -262,6 +327,15 @@ class SelfImproveEngine:
                 boosts[p] = boosts.get(p, 0) + score
         if any(k in low_prompt for k in ("voix", "assistant", "phrase", "commande", "dialogue")):
             boosts["src/stanley/brain/assistant.py"] = boosts.get("src/stanley/brain/assistant.py", 0) + 6
+        if any(k in low_prompt for k in ("audio", "micro", "whisper", "stt", "lexique", "tts", "wake")):
+            for p, score in (("src/stanley/audio/stt.py", 6), ("src/stanley/audio/voice_service.py", 5), ("src/stanley/audio/lexicon.py", 5)):
+                boosts[p] = boosts.get(p, 0) + score
+        if any(k in low_prompt for k in ("caméra", "camera", "geste", "visage", "ptz", "vision", "suivi")):
+            for p, score in (("src/stanley/vision/gestures.py", 6), ("src/stanley/vision/gaze.py", 5), ("src/stanley/vision/camera_ptz.py", 5)):
+                boosts[p] = boosts.get(p, 0) + score
+        if any(k in low_prompt for k in ("outil", "agent", "tool", "loop")):
+            for p, score in (("src/stanley/agent/tools.py", 6), ("src/stanley/agent/loop.py", 5)):
+                boosts[p] = boosts.get(p, 0) + score
 
         scored: list[tuple[int, str]] = []
         for rel in candidates:
@@ -318,14 +392,20 @@ class SelfImproveEngine:
         enabled, default_tier = self._cfg()
         if not enabled:
             raise SelfImproveError("auto_amelioration_desactivee")
-        eff_tier = tier if tier in ("safe", "extended") else default_tier
+        eff_tier = tier if tier in ("safe", "extended", "full") else default_tier
 
         if self._llm_chat is None:
             raise SelfImproveError("llm_indisponible")
 
         context_files = self._pick_context_files(cleaned, eff_tier, target_files)
         context_blob = self._format_context(context_files)
-        prefixes = ALLOW_EXTENDED_PREFIXES if eff_tier == "extended" else ALLOW_SAFE_PREFIXES
+        prefixes = prefixes_for_tier(eff_tier)
+        skill_block = ""
+        if self._skill_store is not None:
+            try:
+                skill_block = self._skill_store.match_prompt_block(cleaned)
+            except Exception:
+                skill_block = ""
 
         sys_prompt = (
             "Tu es le moteur d'auto-amélioration de Stanley. "
@@ -345,6 +425,8 @@ class SelfImproveEngine:
             "Interdit : .env, security/, self_improve/, config.py, __main__.py, stanley.cmd, secrets. "
             f"Maximum {MAX_FILES_PER_PROPOSAL} fichiers. Garde la modification minimale et propre."
         )
+        if skill_block:
+            sys_prompt += f"\n\n{skill_block}"
         user_prompt = f"Demande utilisateur : {cleaned}\n\nContexte :\n{context_blob}"
         messages = [
             {"role": "system", "content": sys_prompt},
@@ -439,7 +521,20 @@ class SelfImproveEngine:
                 all_ok = False
 
             test_targets = [f for f in touched_files if f.startswith("tests/") and f.endswith(".py")]
-            for default_test in ("tests/unit/test_assistant_menu.py", "tests/unit/test_phase1_jarvis.py"):
+            default_tests = ["tests/unit/test_assistant_menu.py", "tests/unit/test_phase1_jarvis.py"]
+            if any("src/stanley/audio/" in f for f in touched_files):
+                default_tests.extend(["tests/unit/test_audio.py", "tests/unit/test_voice_lexicon.py"])
+            if any("src/stanley/vision/" in f for f in touched_files):
+                default_tests.extend(["tests/unit/test_follow.py", "tests/unit/test_vision_simule.py"])
+            if any("src/stanley/agent/" in f for f in touched_files):
+                default_tests.append("tests/unit/test_agent_core.py")
+            if any("src/stanley/skills/" in f for f in touched_files):
+                default_tests.append("tests/unit/test_skills.py")
+            if any("src/stanley/learning/" in f for f in touched_files):
+                default_tests.append("tests/unit/test_learning.py")
+            if any("src/stanley/web_studio/" in f for f in touched_files):
+                default_tests.append("tests/unit/test_web_studio.py")
+            for default_test in default_tests:
                 if (wt_dir / default_test).is_file() and default_test not in test_targets:
                     test_targets.append(default_test)
             if all_ok and test_targets:
@@ -646,8 +741,28 @@ class SelfImproveEngine:
 
             self._git("add", "--", *files)
             msg_summary = str(proposal.get("summary") or "amélioration")[:60]
-            commit_res = self._git("commit", "-m", f"feat(self-improve): {msg_summary} [{proposal_id}]")
+            commit_res = self._git(
+                "-c",
+                "user.name=Stanley",
+                "-c",
+                "user.email=stanley@local",
+                "commit",
+                "--only",
+                "-m",
+                f"feat(self-improve): {msg_summary} [{proposal_id}]",
+                "--",
+                *files,
+            )
             if commit_res.returncode != 0:
+                self._git("reset", "HEAD", "--", *files)
+                tracked = [f for f in files if f not in created_files]
+                if tracked:
+                    self._git("checkout", "--", *tracked)
+                for rel in created_files:
+                    try:
+                        (self.repo_root / rel).unlink()
+                    except OSError:
+                        pass
                 raise SelfImproveError(f"echec_commit_git:{commit_res.stderr.strip()[:160]}")
 
             applied_commit = self._git("rev-parse", "HEAD").stdout.strip()
@@ -700,7 +815,15 @@ class SelfImproveEngine:
             if dirty:
                 raise SelfImproveError("fichiers_modifies_localement")
 
-            rev_res = self._git("revert", "--no-edit", str(target_prop["applied_commit"]))
+            rev_res = self._git(
+                "-c",
+                "user.name=Stanley",
+                "-c",
+                "user.email=stanley@local",
+                "revert",
+                "--no-edit",
+                str(target_prop["applied_commit"]),
+            )
             if rev_res.returncode != 0:
                 self._git("revert", "--abort")
                 raise SelfImproveError("conflit_rollback_git")

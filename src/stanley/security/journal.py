@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -19,17 +20,22 @@ class ActionJournal:
         self.max_entries = max_entries
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS action_journal ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, action TEXT NOT NULL, "
                 "outcome TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}')"
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self):
         conn = sqlite3.connect(self.path, timeout=5.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def log(self, action: str, *, outcome: str = "ok", metadata: dict[str, Any] | None = None) -> None:
         safe = {k: v for k, v in (metadata or {}).items() if k in self.SAFE_META_KEYS and isinstance(v, (str, int, float, bool))}
@@ -55,7 +61,7 @@ class ActionJournal:
 
     def recent(self, limit: int = 50) -> list[dict[str, Any]]:
         n = max(1, min(500, int(limit)))
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, ts, action, outcome, metadata FROM action_journal ORDER BY id DESC LIMIT ?", (n,)
             ).fetchall()
